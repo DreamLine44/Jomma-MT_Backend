@@ -22,6 +22,28 @@ The server is containerized with the included `Dockerfile`. Inject production se
 
 Never commit `.env`. Keep database backups encrypted and test restores. Production MongoDB must support transactions. The API intentionally fails financial transactions if MongoDB transactions are unavailable; do not replace them with non-atomic writes.
 
+## Deploy this service on Railway
+
+This backend is prepared as a separate Railway service using the repository-root `Dockerfile`; no Railway project is created and no deployment is performed by this repository.
+
+**Credential hygiene:** a prior backend commit included the local environment file. Do not reuse credentials from that file for production. Rotate the MongoDB credential and any JWT/admin secrets it contained; removing the file from the current Git index does not remove it from commit history.
+
+1. Create a Railway service from this backend repository and use the repository root as its root directory. Railway detects the capitalized `Dockerfile`. Do not set a fixed `PORT`; the server reads Railway's injected port.
+2. Before deploying, add these service variables in Railway:
+   - `NODE_ENV=production`
+   - `MONGODB_URI`: a MongoDB replica-set or supported sharded-cluster URI. MongoDB Atlas is suitable when network access permits this Railway service.
+   - `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET`: different, cryptographically random values of at least 32 characters each.
+   - `PASSWORD_RESET_WEBHOOK_URL`: an HTTPS delivery endpoint; production startup intentionally fails without it.
+   - `ADMI_NAME`, `ADMI_EMAIL`, and `ADMI_PASSWORD`: use these for the initial Super Admin bootstrap. The password must be 12–72 UTF-8 bytes. After the first successful bootstrap, remove all three variables. The service synchronizes the configured password at every start while these values remain set.
+   - `CORS_ORIGINS`: after the frontend Railway domain exists, set this to that exact origin, such as `https://your-frontend.up.railway.app` (no path or wildcard). Multiple origins may be comma-separated.
+   - Optional receipt branding: `BUSINESS_NAME`, `BUSINESS_PHONE`, and `BUSINESS_ADDRESS`.
+3. Ensure the MongoDB deployment is reachable from Railway. Do not use a standalone MongoDB server: startup verifies transaction-capable topology and required unique indexes. Back up any existing database before index changes. For a new/empty database, install/authenticate the Railway CLI, run `railway link` from this backend checkout and select the configured backend service/environment, then run `railway run npm run db:indexes` once before the API deployment. For an existing database, review the index script and its output carefully; it refuses to replace the legacy ledger index when duplicate ledger lines are detected.
+4. In the Railway service settings, configure the HTTP healthcheck path as `/health` and allow up to 300 seconds for startup. This endpoint checks database readiness; `/health/live` checks only that the process is alive.
+5. Generate a public HTTPS domain for the backend. After deployment, verify `https://<backend-domain>/health/live` and `https://<backend-domain>/health`; the latter must return ready/connected.
+6. Deploy the frontend as a separate Railway service, then add its exact HTTPS origin to this backend's `CORS_ORIGINS` and redeploy the backend.
+
+Keep the backend at one replica until rate limiting uses a shared store; current rate-limit counters are in-process and are not coordinated between replicas. Do not put database credentials, JWT secrets, or admin passwords in source files or Docker build arguments. Because this service requires MongoDB transactions, keep an external replica-set database and tested backups; a platform-provided database is not suitable unless its topology and transaction support are verified.
+
 ## Financial rules
 - Funding records are separate from customer transfers. A funding record does not affect wallet spendable balance until the agent confirms it.
 - Disputed funding stays unavailable until resolved by an authorized process.
