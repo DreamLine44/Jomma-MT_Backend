@@ -1,0 +1,39 @@
+{
+  "name": "jomma-mt-backend",
+  "version": "1.7.0",
+  "private": true,
+  "description": "Jomma-MT remittance transfer and agent wallet management backend",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "seed:admin": "node scripts/seed-admin.js",
+    "test": "node --test",
+    "check": "node scripts/check-syntax.js && node scripts/check-imports.js",
+    "migrate:ledger-payouts": "node scripts/migrate-payout-ledger.js",
+    "db:indexes": "node scripts/create-indexes.js",
+    "test:unit": "node scripts/run-unit-tests.js",
+    "test:integration": "node --test tests/integration/replicaSet.integration.test.js",
+    "check:syntax": "node scripts/check-syntax.js",
+    "check:imports": "node scripts/check-imports.js"
+  },
+  "engines": {
+    "node": "^22.12.0 || >=24.0.0"
+  },
+  "dependencies": {
+    "bcryptjs": "2.4.3",
+    "compression": "1.8.2",
+    "cors": "2.8.5",
+    "dotenv": "16.4.5",
+    "express": "4.22.3",
+    "express-rate-limit": "7.5.0",
+    "helmet": "8.0.0",
+    "jsonwebtoken": "9.0.2",
+    "mongoose": "9.13.6",
+    "morgan": "1.12.1"
+  },
+  "devDependencies": {
+    "nodemon": "3.1.7",
+    "supertest": "7.1.3"
+  }
+}

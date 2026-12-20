@@ -1,0 +1,17 @@
+echo "# Jomma-MT_Backend" >> README.md
+git init
+git add .
+git commit -m "first commit"
+git branch -M main
+git remote add origin https://github.com/DreamLine44/Jomma-MT_Backend.git
+git push -u origin main
+
+
+
+echo "# Jomma-MT_Frontend" >> README.md
+git init
+git add .
+git commit -m "first commit"
+git branch -M main
+git remote add origin https://github.com/DreamLine44/Jomma-MT_Frontend.git
+git push -u origin main

@@ -1,0 +1,488 @@
+openapi: 3.0.3
+info:
+  title: Jomma-MT API
+  version: 1.7.0
+  description: Backend API for transfer requests, agent wallets, funding confirmation, payouts, and audit records.
+servers:
+  - url: http://localhost:5000/api/v1
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    CustomerRegistration:
+      type: object
+      required: [name, email, password]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        email: { type: string, format: email, maxLength: 254 }
+        phone: { type: string, maxLength: 30 }
+        password: { type: string, minLength: 12, description: Maximum 72 UTF-8 bytes }
+    TeamUserCreate:
+      type: object
+      required: [name, email, password, role]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        email: { type: string, format: email, maxLength: 254 }
+        phone: { type: string, maxLength: 30 }
+        password: { type: string, minLength: 7, pattern: '.*\p{L}.*', description: Temporary password must contain at least one Unicode letter and be no more than 72 UTF-8 bytes }
+        role: { type: string, enum: [ADMIN, AGENT, CUSTOMER] }
+        permissions: { type: array, items: { type: string } }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 1, description: Maximum 72 UTF-8 bytes }
+    TransferCreate:
+      type: object
+      required: [recipientName, recipientPhone, sourceCurrency, sourceAmount, payoutCurrency]
+      properties:
+        senderName: { type: string, maxLength: 100, description: Required for Admin/Agent-created transfers; customer sender name is taken from the authenticated account }
+        senderPhone: { type: string, maxLength: 30 }
+        recipientName: { type: string, maxLength: 100 }
+        recipientPhone: { type: string, maxLength: 30 }
+        sourceCurrency: { type: string, enum: [EUR, GBP, GMD] }
+        sourceAmount: { type: number, exclusiveMinimum: 0 }
+        payoutCurrency: { type: string, enum: [EUR, GBP, GMD] }
+        exchangeRate: { type: number, minimum: 0.000001, maximum: 1000000, description: Optional Admin override; requires TRANSFERS_OVERRIDE_PRICING }
+        payoutAmount: { type: number, exclusiveMinimum: 0, description: Optional Admin override; requires TRANSFERS_OVERRIDE_PRICING }
+        pricingOverrideReason: { type: string, minLength: 5, maxLength: 500, description: Mandatory when overriding rate or payout amount }
+        sourceAgentId: { type: string, description: Optional sender-side agent ID for Admin-created transfers }
+    FundingCreate:
+      type: object
+      required: [agentId, currency, amount]
+      properties:
+        agentId: { type: string }
+        currency: { type: string, enum: [EUR, GBP, GMD] }
+        amount: { type: number, exclusiveMinimum: 0 }
+        note: { type: string, maxLength: 500 }
+    PayoutRequest:
+      type: object
+      required: [recipientConfirmed, recipientName, recipientPhone]
+      properties:
+        recipientConfirmed: { type: boolean, enum: [true], description: Agent confirms they physically checked the recipient details against the live transfer. No OTP or collection PIN is used. }
+        recipientName: { type: string, minLength: 1, maxLength: 100, description: Must match the recipient name on the transfer, ignoring case and surrounding spaces. }
+        recipientPhone: { type: string, minLength: 5, maxLength: 30, description: Must match the recipient phone on the transfer; spaces, parentheses, periods and hyphens are ignored. }
+        payoutNote: { type: string, maxLength: 500 }
+    ApiError:
+      type: object
+      properties:
+        success: { type: boolean, example: false }
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+security:
+  - bearerAuth: []
+paths:
+  /auth/register:
+    post:
+      security: []
+      summary: Public customer registration (role is always CUSTOMER)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CustomerRegistration' }
+      responses:
+        '201': { description: Customer account created }
+        '409': { description: Email already registered }
+  /auth/login:
+    post:
+      security: []
+      summary: Login and issue access/refresh tokens
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200': { description: Authenticated }
+        '401': { description: Invalid credentials }
+  /auth/refresh:
+    post:
+      security: []
+      summary: Rotate refresh token (userId and 96-character refreshToken required; expiry is enforced)
+      responses:
+        '200': { description: Tokens rotated }
+        '401': { description: Invalid or revoked refresh token }
+  /auth/change-password:
+    post:
+      summary: Change the authenticated user's password and revoke all existing sessions
+      responses:
+        '200': { description: Password changed and sessions revoked }
+        '401': { description: Current password or authentication invalid }
+  /auth/password-reset/request:
+    post:
+      security: []
+      summary: Request a password reset; responses remain generic and the delivery webhook receives a language hint
+      responses:
+        '200': { description: Generic reset acceptance response; delivery failures do not disclose account status }
+        '429': { description: Password-reset request rate limit exceeded }
+  /auth/password-reset/confirm:
+    post:
+      security: []
+      summary: Confirm a password reset and revoke all existing sessions
+      responses:
+        '200': { description: Password reset completed }
+        '400': { description: Reset token or password invalid }
+        '429': { description: Password-reset confirmation rate limit exceeded }
+  /users:
+    post:
+      summary: Create an agent or customer (admins); Super Admin may create admins
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TeamUserCreate' }
+      responses:
+        '201': { description: User created }
+    get:
+      summary: List users (admins)
+      responses:
+        '200': { description: User list }
+  /wallets/mine:
+    get:
+      summary: Get the authenticated agent's wallet balances
+      responses:
+        '200': { description: Wallet balances }
+  /wallets/fundings:
+    post:
+      summary: Create a pending agent wallet funding record
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 120 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FundingCreate' }
+      responses:
+        '201': { description: Funding awaits agent confirmation }
+    get:
+      summary: List visible funding records
+      responses:
+        '200': { description: Funding records }
+  /wallets/fundings/{id}/confirm:
+    post:
+      summary: Agent confirms wallet funding
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Funding confirmed and wallet credited }
+        '409': { description: Funding is not pending }
+  /wallets/fundings/{id}/dispute:
+    post:
+      summary: Agent disputes wallet funding
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Funding disputed }
+  /transfers:
+    post:
+      summary: Create a transfer request (customer, admin or sender-side agent); Admin creation requires TRANSFERS_CREATE and price overrides separately require TRANSFERS_OVERRIDE_PRICING plus a reason
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 120 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransferCreate' }
+      responses:
+        '201': { description: Transfer created pending approval }
+    get:
+      summary: List transfers visible to the authenticated role
+      parameters:
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 80 }
+      responses:
+        '200': { description: Transfer list }
+  /transfers/summary:
+    get:
+      summary: Get transfer totals and status counts for the authenticated role
+      responses:
+        '200':
+          description: Role-scoped transfer counts, including recipient-assigned counts for agents
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, enum: [true] }
+                  data:
+                    type: object
+                    properties:
+                      total: { type: integer, minimum: 0 }
+                      byStatus: { type: object, additionalProperties: { type: integer, minimum: 0 } }
+                      assignedByStatus: { type: object, additionalProperties: { type: integer, minimum: 0 } }
+  /transfers/{id}/receipt:
+    get:
+      summary: Download the approved transfer PDF receipt
+      description: Available to Super Admin/Admin, the submitting customer, sender-side agent and assigned recipient-side agent. Receipt is informational and does not authorize payout.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: PDF receipt, content: { application/pdf: { schema: { type: string, format: binary } } } }
+        '403': { description: Not authorized to download this receipt }
+        '409': { description: Receipt is not available until approval }
+  /transfers/{id}/approve:
+    post:
+      summary: Admin approves a transfer
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Transfer approved }
+  /transfers/{id}/assign:
+    post:
+      summary: Admin assigns transfer and reserves agent funds
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Transfer assigned }
+        '409': { description: Insufficient funds or invalid transfer state }
+  /transfers/{id}/accept:
+    post:
+      summary: Assigned agent accepts transfer for processing
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Transfer processing }
+  /payments/transfers/{transferId}/payout:
+    post:
+      summary: Agent records payout after confirming recipient details
+      parameters:
+        - in: path
+          name: transferId
+          required: true
+          schema: { type: string }
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 120 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PayoutRequest' }
+      responses:
+        '200': { description: Payout recorded }
+        '409': { description: Transfer not eligible or insufficient reserved balance }
+  /ledger/mine:
+    get:
+      summary: List the authenticated agent's own wallet ledger entries
+      responses:
+        '200': { description: Agent wallet ledger history }
+  /ledger/reconcile:
+    get:
+      summary: Check ledger debit/credit balance by transaction and currency
+      responses:
+        '200': { description: Reconciliation result }
+
+  /wallets/agents/{agentId}:
+    get:
+      summary: Get an agent wallet summary
+      parameters:
+        - in: path
+          name: agentId
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Wallet summary }
+  /wallets/agents/{agentId}/adjustments:
+    get:
+      summary: List an agent's immutable wallet adjustment history
+      parameters:
+        - in: path
+          name: agentId
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Adjustment history }
+    post:
+      summary: Create a reasoned CREDIT or DEBIT adjustment to available wallet funds
+      parameters:
+        - in: path
+          name: agentId
+          required: true
+          schema: { type: string }
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 120 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currency, amount, direction, reason]
+              properties:
+                currency: { type: string, enum: [EUR, GBP, GMD] }
+                amount: { type: number, exclusiveMinimum: 0 }
+                direction: { type: string, enum: [CREDIT, DEBIT] }
+                reason: { type: string, minLength: 5, maxLength: 500 }
+      responses:
+        '201': { description: Adjustment recorded with matching ledger entries }
+        '409': { description: Insufficient balance or idempotency conflict }
+  /wallets/summary:
+    get:
+      summary: Get wallet summaries for all agents
+      responses:
+        '200': { description: Agent wallet summaries }
+  /wallets/fundings/{id}/reopen:
+    post:
+      summary: Reopen a disputed funding for agent confirmation
+      responses:
+        '200': { description: Funding reopened }
+  /transfers/{id}/reject:
+    post:
+      summary: Reject a pending transfer with a reason
+      responses:
+        '200': { description: Transfer rejected }
+  /transfers/{id}/hold:
+    post:
+      summary: Put a transfer on hold
+      responses:
+        '200': { description: Transfer put on hold }
+  /transfers/{id}/release-hold:
+    post:
+      summary: Release a transfer hold
+      responses:
+        '200': { description: Transfer hold released }
+  /transfers/{id}/cancel:
+    post:
+      summary: Cancel a transfer and release its reservation
+      responses:
+        '200': { description: Transfer cancelled }
+  /ledger/wallet-check/{agentId}:
+    get:
+      summary: Compare agent wallet snapshots with wallet ledger lines
+      responses:
+        '200': { description: Wallet ledger comparison }
+
+  /wallets/fundings/{id}/resolve:
+    post:
+      summary: Resolve a disputed funding by reopening it or cancelling it
+      responses:
+        '200': { description: Funding dispute resolved }
+        '409': { description: Funding is not disputed }
+  /rates/current:
+    get:
+      summary: Get the current configured exchange rate for a currency pair
+      responses:
+        '200': { description: Current rate }
+        '404': { description: No active rate configured }
+  /rates:
+    get:
+      summary: List exchange-rate history (RATES_READ)
+      responses:
+        '200': { description: Exchange-rate records }
+    post:
+      summary: Create an exchange-rate record (RATES_WRITE; rate precision is limited to 8 decimal places)
+      responses:
+        '201': { description: Exchange rate created }
+  /rates/{id}/status:
+    patch:
+      summary: Activate or deactivate an exchange-rate record (RATES_WRITE)
+      responses:
+        '200': { description: Exchange-rate status changed }
+  /transfers/my/receipts:
+    get:
+      summary: List the authenticated customer's approved transfers
+      parameters:
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 80 }
+      responses:
+        '200': { description: Customer transfer receipts }
+  /transfers/reference/{reference}/receipt:
+    get:
+      summary: Download an approved transfer receipt by reference
+      responses:
+        '200': { description: PDF receipt }
+  /payments/mine:
+    get:
+      summary: List paid transfers assigned to the authenticated agent
+      responses:
+        '200': { description: Agent payout history }
+  /payments:
+    get:
+      summary: List paid transfers (TRANSFERS_READ)
+      responses:
+        '200': { description: Paid transfers }
+  /notifications:
+    get:
+      summary: List the authenticated user's notifications
+      responses:
+        '200': { description: Notifications }
+  /notifications/{id}/read:
+    patch:
+      summary: Mark one of the authenticated user's notifications as read
+      responses:
+        '200': { description: Notification updated }
+  /audit-logs:
+    get:
+      summary: List audit records (AUDIT_READ)
+      responses:
+        '200': { description: Audit records }
+
+  /wallets/fundings/{id}/cancel:
+    post:
+      summary: Cancel pending or disputed funding with a reason (administrator)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Funding cancelled }
+        '409': { description: Funding is no longer cancellable }
+  /users/{id}/status:
+    patch:
+      summary: Suspend, disable or reactivate an account with a reason
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Account status updated }
+        '409': { description: Agent has active transfers, reservations or unresolved funding }
+  /users/{id}/permissions:
+    patch:
+      summary: Super Admin updates an Admin permission set; a reason is required
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Admin permissions updated }
