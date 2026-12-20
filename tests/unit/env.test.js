@@ -74,14 +74,31 @@ test('warns when the unsupported JWT access expiry variable is configured', () =
   assert.match(warnings.join('\n'), /ACCESS_TOKEN_MINUTES/);
 });
 
-test('requires a valid password-reset delivery provider in production', () => {
+test('allows production startup without a password-reset provider but warns that the endpoint will be unavailable', () => {
+  const originalWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    withEnv({
+      MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
+      JWT_ACCESS_SECRET: 'a'.repeat(40),
+      JWT_REFRESH_SECRET: 'b'.repeat(40),
+      NODE_ENV: 'production'
+    }, () => {
+      assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
+    });
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.match(warnings.join('\n'), /password-reset requests will return 503/i);
+
   withEnv({
     MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
     JWT_ACCESS_SECRET: 'a'.repeat(40),
     JWT_REFRESH_SECRET: 'b'.repeat(40),
     NODE_ENV: 'production'
   }, () => {
-    assert.throws(() => validateProductionConfig(loadEnv()), /RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL/);
+    assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
   });
 
   withEnv({

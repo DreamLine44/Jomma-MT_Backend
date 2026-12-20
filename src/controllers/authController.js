@@ -93,6 +93,10 @@ module.exports = (config) => ({
     res.json({ success: true, data: { accessToken, refreshToken: pair.refreshToken, expiresIn: config.accessMinutes * 60 } });
   }),
   requestPasswordReset: asyncHandler(async (req, res) => {
+    const hasResetDelivery = Boolean(config.passwordResetWebhookUrl || (config.resendApiKey && config.passwordResetFromEmail));
+    if (config.nodeEnv === 'production' && !hasResetDelivery) {
+      throw new AppError('Password recovery is temporarily unavailable. Please contact your administrator.', 503, 'PASSWORD_RESET_UNAVAILABLE');
+    }
     const rawEmail = req.body.email;
     const email = typeof rawEmail === 'string' && rawEmail.length <= 254
       ? rawEmail.trim().toLowerCase()

@@ -47,7 +47,7 @@ function loadEnv() {
 function validateProductionConfig(config) {
   const hasResendDelivery = Boolean(config.resendApiKey && config.passwordResetFromEmail);
   if (config.nodeEnv === 'production' && !config.passwordResetWebhookUrl && !hasResendDelivery) {
-    throw new Error('Configure RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL, or PASSWORD_RESET_WEBHOOK_URL, so production password resets can be delivered.');
+    console.warn('Password reset delivery is not configured; production password-reset requests will return 503.');
   }
 }
 

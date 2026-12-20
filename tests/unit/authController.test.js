@@ -96,3 +96,21 @@ test('password-reset requests deliver localized email through Resend without exp
   assert.match(deliveredRequest.payload.text, /código de restablecimiento/i);
   assert.match(deliveredRequest.payload.text, /[a-f0-9]{64}/);
 });
+
+test('password-reset requests return an explicit service-unavailable response when production delivery is not configured', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const app = express();
+  app.use(express.json());
+  app.post('/password-reset/request', authController({ nodeEnv: 'production' }).requestPasswordReset);
+  app.use(errorHandler);
+
+  const [active, unknown] = await Promise.all([
+    request(app).post('/password-reset/request').send({ email: 'active@example.com' }),
+    request(app).post('/password-reset/request').send({ email: 'unknown@example.com' })
+  ]);
+
+  assert.equal(active.status, 503);
+  assert.equal(unknown.status, 503);
+  assert.deepEqual(active.body, unknown.body);
+  assert.match(active.body.error.message, /temporarily unavailable/i);
+});

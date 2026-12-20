@@ -12,7 +12,7 @@
 
 ## Current re-audit changes
 
-- Password-reset requests now use indexed token lookup and endpoint-specific rate limits. Delivery failures remain generic to prevent account enumeration, are bounded by a timeout, and log only the request ID. Production can send localized reset emails directly through Resend or use a custom HTTPS webhook; startup refuses to run without one of these delivery configurations.
+- Password-reset requests now use indexed token lookup and endpoint-specific rate limits. Delivery failures remain generic to prevent account enumeration, are bounded by a timeout, and log only the request ID. Production can send localized reset emails directly through Resend or use a custom HTTPS webhook. Without a provider, startup warns and reset requests return an explicit 503 without revealing whether an account exists.
 - Authentication now forwards database outages as server errors rather than reporting them as invalid sessions. Readiness checks ping MongoDB with a bounded timeout.
 - Added query indexes for common paginated lists and dashboard queries; required-index verification now includes the reset-token index.
 - Updated runtime constraints and deployment images/CI to supported Node.js releases. Frontend static assets now receive their own CSP and security headers in Nginx.
@@ -78,7 +78,7 @@
 
 ## Remaining blockers — not certified for live operation
 
-1. **Reset delivery:** configure and verify a production Resend sender domain/API key or a trusted HTTPS webhook. Delivery is not durable yet: retries, queueing, delivery monitoring and alerting remain to be implemented.
+1. **Reset delivery:** configure and verify a production Resend sender domain/API key or a trusted HTTPS webhook to enable recovery. Without one, password-reset requests are unavailable. Delivery is not durable yet: retries, queueing, delivery monitoring and alerting remain to be implemented.
 2. **Rate-limit deployment:** current rate limits use in-process storage; use a shared store for multiple API instances and validate proxy/IP configuration in the production topology.
 3. **Integration and concurrency testing:** run the skipped transaction suite only against a disposable MongoDB replica set. Add broader endpoint-level tests for permissions, funding, assignment/reassignment, payout retries, concurrent reservations, receipts and reconciliation. Never point destructive integration tests at production data.
 4. **Frontend integration:** run authenticated end-to-end flows against a staging API and verify responsive desktop/mobile behavior in real browsers; current frontend tests/build/lint do not prove all role/API combinations work in deployment.

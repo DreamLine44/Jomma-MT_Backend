@@ -119,9 +119,10 @@ paths:
   /auth/password-reset/request:
     post:
       security: []
-      summary: Request a password reset; responses remain generic and configured email delivery uses the request language
+      summary: Request a password reset; configured email is localized and missing production delivery returns 503
       responses:
         '200': { description: Generic reset acceptance response; delivery failures do not disclose account status }
+        '503': { description: Password reset delivery is not configured in production }
         '429': { description: Password-reset request rate limit exceeded }
   /auth/password-reset/confirm:
     post:
