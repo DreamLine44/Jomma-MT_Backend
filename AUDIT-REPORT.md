@@ -12,6 +12,7 @@
 
 ## Current re-audit changes
 
+- A follow-up production-readiness pass now treats incomplete Resend settings like an unavailable reset provider instead of aborting startup; it emits a warning and password-reset requests return 503. Production CORS now requires at least one exact HTTPS origin and rejects paths/insecure origins. The frontend Vite development server now binds only to localhost by default; LAN exposure must be explicitly requested with the documented HTTPS setup. Public customer self-registration is disabled in production, matching the documented staff-provisioned onboarding model. Removed the tracked `Untitled-1.yaml` scratch file, which contained broad `git add .` and initial-repository commands rather than YAML.
 - Password-reset requests now use indexed token lookup and endpoint-specific rate limits. Delivery failures remain generic to prevent account enumeration, are bounded by a timeout, and log only the request ID. Production can send localized reset emails directly through Resend or use a custom HTTPS webhook. Without a provider, startup warns and reset requests return an explicit 503 without revealing whether an account exists.
 - Authentication now forwards database outages as server errors rather than reporting them as invalid sessions. Readiness checks ping MongoDB with a bounded timeout.
 - Added query indexes for common paginated lists and dashboard queries; required-index verification now includes the reset-token index.
@@ -69,12 +70,11 @@
 
 ## Verification performed
 
-- Backend `npm run test:unit`: 36 passed, 0 failed. `npm run check` passed — syntax check for 66 JavaScript files and local import check for 67 files. The MongoDB replica-set integration suite was not run in this verification.
-- Frontend `npm test`: 17 passed; `npm run lint` and `npm run build` passed. Browser checks confirmed Spanish sign-in rendering and language preference persistence, a scrollable/collapsible desktop sidebar at a 650px viewport height, and an openable mobile drawer with no horizontal page overflow at 375px. The authenticated layout smoke used cached test identity data; API integration was not validated.
-- `npm audit`: 0 vulnerabilities reported for both packages.
-- OpenAPI YAML parsed successfully and documents the role-scoped transfer summary and paginated receipt search.
-- Read-only MongoDB connection and critical-index verification passed. A local HTTP `GET /health` returned `200 ready/connected`.
-- Docker and Nginx executables were unavailable, so container configuration could not be validated with their native config/test commands.
+- Latest backend `npm test`: 41 passed, 0 failed, 1 replica-set integration test skipped because `TEST_MONGODB_URI` was deliberately unset; no database was accessed. `npm run check` passed — syntax check for 66 JavaScript files and local import check for 67 files.
+- Latest frontend `npm test`: 17 passed; `npm run lint` and `npm run build` passed. Vite's resolved development host is `127.0.0.1`.
+- Full `npm audit`: 0 vulnerabilities reported for both packages.
+- A prior same-day verification parsed the OpenAPI YAML and passed a read-only MongoDB connectivity/index check with `/health` returning ready. Those external checks were not repeated during this cleanup pass.
+- Docker and Nginx executables are unavailable in this environment, so container configuration could not be validated with their native config/test commands.
 
 ## Remaining blockers — not certified for live operation
 
@@ -84,7 +84,7 @@
 4. **Frontend integration:** run authenticated end-to-end flows against a staging API and verify responsive desktop/mobile behavior in real browsers; current frontend tests/build/lint do not prove all role/API combinations work in deployment.
    - Review remaining dynamic backend errors and content for complete Spanish coverage; unknown server-generated messages may remain in English.
 5. **Container validation:** validate Docker builds, Nginx syntax, CSP compatibility, health checks and shutdown behavior in the actual deployment environment. The frontend image requires either a build-time API origin or an external same-origin `/api/v1` reverse-proxy route; validate this routing against the actual deployment.
-6. **Security operations:** add administrator 2FA and session/device management; complete independent security review, monitoring/alerting, incident response, encrypted backups and restore drills.
+6. **Security operations:** rotate the database, JWT and administrator credentials previously exposed in chat; add administrator 2FA and session/device management; complete independent security review, monitoring/alerting, incident response, encrypted backups and restore drills. `ADMI_*` bootstrap credentials are reapplied on every server start while configured, so changing the password in the app alone will not persist across restarts.
 7. **Accounting acceptance:** reconcile opening balances and historical ledger treatment, validate funding evidence, rate governance, agent statements and ledger-to-wallet reconciliation with the accounting owner. Back up before any legacy payout-ledger migration.
 8. **Payments and regulation:** the software records transfer and payout workflows but does not move money or connect to payment rails. Confirm applicable Spain and The Gambia licensing, partner, AML/KYC and consumer-protection requirements with qualified professionals before live use.
 9. **Configuration:** `JWT_ACCESS_EXPIRES_IN` is not supported. Use `ACCESS_TOKEN_MINUTES`; the application emits a startup warning when the unsupported name is set.

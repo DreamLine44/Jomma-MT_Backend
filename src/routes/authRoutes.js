@@ -6,7 +6,9 @@ module.exports = (config) => {
   const router = express.Router();
   const controller = authController(config);
 
-  router.post('/register', controller.registerCustomer);
+  if (config.nodeEnv !== 'production') {
+    router.post('/register', controller.registerCustomer);
+  }
   router.post('/login', controller.login);
   router.post('/refresh', controller.refreshSession);
   router.post('/password-reset/request', controller.requestPasswordReset);

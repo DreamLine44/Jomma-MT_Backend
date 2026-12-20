@@ -33,6 +33,21 @@ test('creates an Express app with liveness and request-id responses', async () =
   assert.match(response.headers['x-request-id'], /^[A-Za-z0-9._-]{1,128}$/);
 });
 
+test('disables public customer registration in production', async () => {
+  const app = createApp({
+    nodeEnv: 'production',
+    corsOrigins: ['https://app.example.com'],
+    loginRateLimit: 10
+  });
+
+  const response = await request(app)
+    .post('/api/v1/auth/register')
+    .send({ name: 'Customer', email: 'customer@example.com', password: 'a-secure-password' });
+
+  assert.equal(response.status, 404);
+  assert.equal(response.body.error.code, 'NOT_FOUND');
+});
+
 test('reports the API as not ready while MongoDB is disconnected', async () => {
   const app = createApp({
     nodeEnv: 'test',

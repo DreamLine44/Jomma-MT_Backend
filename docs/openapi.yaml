@@ -82,7 +82,7 @@ paths:
   /auth/register:
     post:
       security: []
-      summary: Public customer registration (role is always CUSTOMER)
+      summary: Development-only customer registration (disabled in production)
       requestBody:
         required: true
         content:
@@ -91,6 +91,7 @@ paths:
       responses:
         '201': { description: Customer account created }
         '409': { description: Email already registered }
+        '404': { description: Route is not exposed in production }
   /auth/login:
     post:
       security: []

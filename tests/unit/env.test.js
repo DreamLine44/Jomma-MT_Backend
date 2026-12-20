@@ -83,7 +83,8 @@ test('allows production startup without a password-reset provider but warns that
       MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
       JWT_ACCESS_SECRET: 'a'.repeat(40),
       JWT_REFRESH_SECRET: 'b'.repeat(40),
-      NODE_ENV: 'production'
+      NODE_ENV: 'production',
+      CORS_ORIGINS: 'https://app.example.com'
     }, () => {
       assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
     });
@@ -96,7 +97,8 @@ test('allows production startup without a password-reset provider but warns that
     MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
     JWT_ACCESS_SECRET: 'a'.repeat(40),
     JWT_REFRESH_SECRET: 'b'.repeat(40),
-    NODE_ENV: 'production'
+    NODE_ENV: 'production',
+    CORS_ORIGINS: 'https://app.example.com'
   }, () => {
     assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
   });
@@ -106,6 +108,7 @@ test('allows production startup without a password-reset provider but warns that
     JWT_ACCESS_SECRET: 'a'.repeat(40),
     JWT_REFRESH_SECRET: 'b'.repeat(40),
     NODE_ENV: 'production',
+    CORS_ORIGINS: 'https://app.example.com',
     RESEND_API_KEY: 're_test_key',
     PASSWORD_RESET_FROM_EMAIL: 'security@example.com'
   }, () => {
@@ -117,9 +120,59 @@ test('allows production startup without a password-reset provider but warns that
     JWT_ACCESS_SECRET: 'a'.repeat(40),
     JWT_REFRESH_SECRET: 'b'.repeat(40),
     NODE_ENV: 'production',
+    CORS_ORIGINS: 'https://app.example.com',
     RESEND_API_KEY: 're_test_key',
     PASSWORD_RESET_FROM_EMAIL: 'not-an-email'
   }, () => {
     assert.throws(loadEnv, /PASSWORD_RESET_FROM_EMAIL must be a valid email address/);
+  });
+});
+
+test('allows production startup with incomplete Resend settings and warns that password reset is unavailable', () => {
+  const originalWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    for (const resendSettings of [
+      { RESEND_API_KEY: 're_test_key' },
+      { PASSWORD_RESET_FROM_EMAIL: 'not-an-email' }
+    ]) {
+      withEnv({
+        MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
+        JWT_ACCESS_SECRET: 'a'.repeat(40),
+        JWT_REFRESH_SECRET: 'b'.repeat(40),
+        NODE_ENV: 'production',
+        CORS_ORIGINS: 'https://app.example.com',
+        ...resendSettings
+      }, () => {
+        assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
+      });
+    }
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.match(warnings.join('\n'), /needs both RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL/i);
+  assert.match(warnings.join('\n'), /password-reset requests will return 503/i);
+});
+
+test('requires exact HTTPS frontend origins in production', () => {
+  const required = {
+    MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
+    JWT_ACCESS_SECRET: 'a'.repeat(40),
+    JWT_REFRESH_SECRET: 'b'.repeat(40),
+    NODE_ENV: 'production'
+  };
+
+  withEnv(required, () => {
+    assert.throws(loadEnv, /CORS_ORIGINS must include the HTTPS frontend origin/);
+  });
+  withEnv({ ...required, CORS_ORIGINS: 'http://localhost:5173' }, () => {
+    assert.throws(loadEnv, /CORS_ORIGINS must use HTTPS in production/);
+  });
+  withEnv({ ...required, CORS_ORIGINS: 'https://app.example.com/api' }, () => {
+    assert.throws(loadEnv, /exact HTTP\(S\) origins without paths/);
+  });
+  withEnv({ ...required, CORS_ORIGINS: 'https://app.example.com, https://app.example.com' }, () => {
+    assert.deepEqual(loadEnv().corsOrigins, ['https://app.example.com']);
   });
 });

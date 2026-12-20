@@ -22,6 +22,24 @@ function loadEnv() {
   if (![port, accessMinutes, refreshDays, bcryptRounds, loginRateLimit].every(Number.isInteger) || port < 1 || port > 65535 || accessMinutes < 1 || accessMinutes > 1440 || refreshDays < 1 || refreshDays > 365 || bcryptRounds < 10 || bcryptRounds > 15 || loginRateLimit < 1 || loginRateLimit > 100) throw new Error('Invalid numeric environment configuration.');
   const nodeEnv = process.env.NODE_ENV || 'development';
   if (!['development', 'test', 'production'].includes(nodeEnv)) throw new Error('NODE_ENV must be development, test, or production.');
+  const corsOrigins = [...new Set((process.env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean))];
+  if (nodeEnv === 'production' && corsOrigins.length === 0) {
+    throw new Error('CORS_ORIGINS must include the HTTPS frontend origin in production.');
+  }
+  for (const origin of corsOrigins) {
+    let parsedOrigin;
+    try {
+      parsedOrigin = new URL(origin);
+    } catch {
+      throw new Error('CORS_ORIGINS must contain only exact HTTP(S) origins without paths.');
+    }
+    if (!['https:', 'http:'].includes(parsedOrigin.protocol) || parsedOrigin.origin !== origin) {
+      throw new Error('CORS_ORIGINS must contain only exact HTTP(S) origins without paths.');
+    }
+    if (nodeEnv === 'production' && parsedOrigin.protocol !== 'https:') {
+      throw new Error('CORS_ORIGINS must use HTTPS in production.');
+    }
+  }
   const passwordResetWebhookUrl = (process.env.PASSWORD_RESET_WEBHOOK_URL || '').trim();
   if (passwordResetWebhookUrl) {
     try {
@@ -35,19 +53,21 @@ function loadEnv() {
   }
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
   const passwordResetFromEmail = (process.env.PASSWORD_RESET_FROM_EMAIL || '').trim();
-  if (Boolean(resendApiKey) !== Boolean(passwordResetFromEmail)) {
-    throw new Error('RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL must be configured together.');
-  }
-  if (passwordResetFromEmail && !isValidEmail(passwordResetFromEmail)) {
+  const hasResendDelivery = Boolean(resendApiKey && passwordResetFromEmail);
+  if (hasResendDelivery && !isValidEmail(passwordResetFromEmail)) {
     throw new Error('PASSWORD_RESET_FROM_EMAIL must be a valid email address.');
   }
-  return { port, mongoUri: process.env.MONGODB_URI, accessSecret: process.env.JWT_ACCESS_SECRET, refreshSecret: process.env.JWT_REFRESH_SECRET, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, passwordResetWebhookUrl: passwordResetWebhookUrl || null, resendApiKey: resendApiKey || null, passwordResetFromEmail: passwordResetFromEmail || null, corsOrigins: (process.env.CORS_ORIGINS || '').split(',').map(x => x.trim()).filter(Boolean), businessName: process.env.BUSINESS_NAME || 'Jomma-MT', businessPhone: process.env.BUSINESS_PHONE || '', businessAddress: process.env.BUSINESS_ADDRESS || '', nodeEnv };
+  return { port, mongoUri: process.env.MONGODB_URI, accessSecret: process.env.JWT_ACCESS_SECRET, refreshSecret: process.env.JWT_REFRESH_SECRET, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, passwordResetWebhookUrl: passwordResetWebhookUrl || null, resendApiKey: resendApiKey || null, passwordResetFromEmail: passwordResetFromEmail || null, corsOrigins, businessName: process.env.BUSINESS_NAME || 'Jomma-MT', businessPhone: process.env.BUSINESS_PHONE || '', businessAddress: process.env.BUSINESS_ADDRESS || '', nodeEnv };
 }
 
 function validateProductionConfig(config) {
   const hasResendDelivery = Boolean(config.resendApiKey && config.passwordResetFromEmail);
   if (config.nodeEnv === 'production' && !config.passwordResetWebhookUrl && !hasResendDelivery) {
-    console.warn('Password reset delivery is not configured; production password-reset requests will return 503.');
+    const hasPartialResendConfig = Boolean(config.resendApiKey) !== Boolean(config.passwordResetFromEmail);
+    const message = hasPartialResendConfig
+      ? 'Resend password-reset delivery needs both RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL;'
+      : 'Password reset delivery is not configured;';
+    console.warn(`${message} production password-reset requests will return 503.`);
   }
 }
 
