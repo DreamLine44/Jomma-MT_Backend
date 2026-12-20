@@ -16,6 +16,12 @@
 - Added English and Spanish UI localization with a persistent language selector, browser-language fallback, locale-aware dates/currency, and `Accept-Language` hints for API requests. Spanish PDF receipts and password-reset delivery language hints are supported.
 - Fixed localized child rendering to preserve React list keys and prevent the browser console warning observed during the sign-in smoke test.
 - Admin-issued temporary passwords now require at least 7 characters and one letter, while retaining bcrypt's 72-byte limit; the creation form tells recipients to change it from Account Security after sign-in. Customer registration and user-selected password changes keep their existing stronger minimum.
+- Dashboard KPI cards now use role-scoped server-side counts instead of counts from the first paginated page. Agent payout-ready figures distinguish recipient-side assignments from sender-side visibility; active-agent totals use filtered pagination counts.
+- Reworked the role-scoped transfer summary to use parallel `countDocuments` queries instead of the failing grouped aggregation, retaining the complete transfer-status breakdown and agent assignment counts.
+- Customer receipt search now runs server-side across reference/name/phone before pagination, and validates query types and lengths.
+- The frontend API client now rejects successful HTML, malformed JSON, unexpected JSON envelopes and incomplete refresh responses instead of treating them as successful requests.
+- The workspace sidebar navigation now scrolls independently on short viewports, supports an accessible desktop collapse/reopen toggle, and keeps its mobile drawer behavior. Creating a team member resets user pagination and reloads the team and active-agent counts so the new account is visible immediately.
+- The frontend Docker build accepts `VITE_API_BASE_URL` as a build argument. Deployment docs now clarify that the included Nginx serves static assets only; same-origin deployments need an external `/api/v1` proxy. Added backend CI for install, syntax/import checks, tests and dependency audit.
 
 ## Changes made in v1.7.0
 
@@ -57,11 +63,10 @@
 
 ## Verification performed
 
-- Backend `npm test`: 32 passed, 0 failed, 1 MongoDB replica-set integration test skipped because `TEST_MONGODB_URI` is not configured.
-- Backend `npm run check`: passed — syntax check for 65 JavaScript files and local import check for 66 files.
-- Frontend `npm test`: 14 passed; `npm run lint` and `npm run build` passed. Browser smoke check confirmed Spanish sign-in rendering and language preference persistence; the sign-in layout had no horizontal overflow at a 375px mobile viewport.
-- `npm audit --omit=dev`: 0 vulnerabilities reported for both packages.
-- OpenAPI YAML parsed successfully: 42 paths, version 1.7.0.
+- Backend `npm run test:unit`: 36 passed, 0 failed. `npm run check` passed — syntax check for 66 JavaScript files and local import check for 67 files. The MongoDB replica-set integration suite was not run in this verification.
+- Frontend `npm test`: 17 passed; `npm run lint` and `npm run build` passed. Browser checks confirmed Spanish sign-in rendering and language preference persistence, a scrollable/collapsible desktop sidebar at a 650px viewport height, and an openable mobile drawer with no horizontal page overflow at 375px. The authenticated layout smoke used cached test identity data; API integration was not validated.
+- `npm audit`: 0 vulnerabilities reported for both packages.
+- OpenAPI YAML parsed successfully and documents the role-scoped transfer summary and paginated receipt search.
 - Read-only MongoDB connection and critical-index verification passed. A local HTTP `GET /health` returned `200 ready/connected`.
 - Docker and Nginx executables were unavailable, so container configuration could not be validated with their native config/test commands.
 
@@ -72,7 +77,7 @@
 3. **Integration and concurrency testing:** run the skipped transaction suite only against a disposable MongoDB replica set. Add broader endpoint-level tests for permissions, funding, assignment/reassignment, payout retries, concurrent reservations, receipts and reconciliation. Never point destructive integration tests at production data.
 4. **Frontend integration:** run authenticated end-to-end flows against a staging API and verify responsive desktop/mobile behavior in real browsers; current frontend tests/build/lint do not prove all role/API combinations work in deployment.
    - Review remaining dynamic backend errors and content for complete Spanish coverage; unknown server-generated messages may remain in English.
-5. **Container validation:** validate Docker builds, Nginx syntax, CSP compatibility, health checks and shutdown behavior in the actual deployment environment.
+5. **Container validation:** validate Docker builds, Nginx syntax, CSP compatibility, health checks and shutdown behavior in the actual deployment environment. The frontend image requires either a build-time API origin or an external same-origin `/api/v1` reverse-proxy route; validate this routing against the actual deployment.
 6. **Security operations:** add administrator 2FA and session/device management; complete independent security review, monitoring/alerting, incident response, encrypted backups and restore drills.
 7. **Accounting acceptance:** reconcile opening balances and historical ledger treatment, validate funding evidence, rate governance, agent statements and ledger-to-wallet reconciliation with the accounting owner. Back up before any legacy payout-ledger migration.
 8. **Payments and regulation:** the software records transfer and payout workflows but does not move money or connect to payment rails. Confirm applicable Spain and The Gambia licensing, partner, AML/KYC and consumer-protection requirements with qualified professionals before live use.

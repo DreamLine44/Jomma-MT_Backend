@@ -48,7 +48,7 @@ Base path: `/api/v1`
 - `POST /users`, `GET /users`, `PATCH /users/:id/status`, `PATCH /users/:id/permissions`
 - `GET /wallets/mine`, `GET /wallets/summary`, `GET /wallets/agents/:agentId`, `GET /wallets/agents/:agentId/adjustments`, `POST /wallets/agents/:agentId/adjustments`
 - `POST /wallets/fundings`, `GET /wallets/fundings`, `POST /wallets/fundings/:id/confirm`, `/dispute`, `/cancel`
-- `POST /transfers` (admins, customers and sender-side agents), `GET /transfers`, `GET /transfers/:id`, `GET /transfers/:id/receipt` (download PDF), `POST /transfers/:id/approve`, `/reject`, `/assign`, `/accept`, `/hold`, `/release-hold`, `/cancel`
+- `POST /transfers` (admins, customers and sender-side agents), `GET /transfers`, `GET /transfers/summary`, `GET /transfers/my/receipts` (supports paginated `q` search), `GET /transfers/:id`, `GET /transfers/:id/receipt` (download PDF), `POST /transfers/:id/approve`, `/reject`, `/assign`, `/accept`, `/hold`, `/release-hold`, `/cancel`
 - `GET /payments/mine` (agent's paid transfers), `POST /payments/transfers/:transferId/payout`, `GET /payments` (administrators)
 - `GET /ledger/mine` (agent's own wallet ledger history)
 - `GET /ledger`, `GET /ledger/reconcile`, `GET /ledger/wallet-check/:agentId`
@@ -68,7 +68,7 @@ This repository is an improved development foundation, not a certified productio
 8. Confirm all required Spain and The Gambia licensing/partner arrangements with qualified compliance professionals before using the software for live remittance operations. Software does not grant authorization.
 
 ## Tests
-Run `npm run check` for JavaScript syntax and local import checks, then `npm test`. Unit tests cover environment validation, authentication error handling, password-reset privacy, money conversion and decimal-safe payout calculation, pagination/email validation and PDF receipt output. A replica-set transaction rollback integration test is available and is skipped unless `TEST_MONGODB_URI` is configured. These tests are not a substitute for endpoint-level authorization and concurrency tests. Run the suite in CI against a disposable MongoDB replica set before production.
+Run `npm run check` for JavaScript syntax and local import checks, then `npm test`. Backend CI runs these checks and `npm audit` for pushes and pull requests. Unit tests cover environment validation, authentication error handling, password-reset privacy, money conversion and decimal-safe payout calculation, pagination/email validation, role-scoped dashboard counts, receipt search and PDF output. A replica-set transaction rollback integration test is available and is skipped unless `TEST_MONGODB_URI` is configured. These tests are not a substitute for broader endpoint-level authorization and concurrency tests.
 
 
 ## Additional completed workflows
@@ -129,7 +129,7 @@ The controllers currently contain the domain workflows as well as HTTP response 
 
 - `.env.example` contains safe placeholders; you must copy it to `.env` and replace the MongoDB URI and both JWT secrets before starting the API. No real database credentials are included in this archive.
 - The MongoDB URI must point to a replica set. For local development, initialize a local replica set and include its replica-set name in the URI.
-- `npm install` generates `package-lock.json`; commit that generated lockfile and use `npm ci` for deployment. A lockfile is not bundled because package registry access was unavailable during this audit.
+- `package-lock.json` is committed; use `npm ci` for reproducible local and deployment installs.
 - Exchange rates are stored to a maximum of 8 decimal places. Payout minor units are calculated using integer arithmetic and half-up rounding rather than binary floating-point multiplication.
 
 ## v1.7.0 financial hardening

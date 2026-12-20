@@ -207,8 +207,30 @@ paths:
         '201': { description: Transfer created pending approval }
     get:
       summary: List transfers visible to the authenticated role
+      parameters:
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 80 }
       responses:
         '200': { description: Transfer list }
+  /transfers/summary:
+    get:
+      summary: Get transfer totals and status counts for the authenticated role
+      responses:
+        '200':
+          description: Role-scoped transfer counts, including recipient-assigned counts for agents
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, enum: [true] }
+                  data:
+                    type: object
+                    properties:
+                      total: { type: integer, minimum: 0 }
+                      byStatus: { type: object, additionalProperties: { type: integer, minimum: 0 } }
+                      assignedByStatus: { type: object, additionalProperties: { type: integer, minimum: 0 } }
   /transfers/{id}/receipt:
     get:
       summary: Download the approved transfer PDF receipt
@@ -395,6 +417,10 @@ paths:
   /transfers/my/receipts:
     get:
       summary: List the authenticated customer's approved transfers
+      parameters:
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 80 }
       responses:
         '200': { description: Customer transfer receipts }
   /transfers/reference/{reference}/receipt:

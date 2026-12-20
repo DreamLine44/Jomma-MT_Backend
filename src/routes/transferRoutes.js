@@ -10,6 +10,7 @@ module.exports = (config) => {
   router.use(authenticate(config));
   router.post('/', allowRoles('SUPER_ADMIN', 'ADMIN', 'CUSTOMER', 'AGENT'), controller.createTransfer);
   router.get('/', controller.listTransfers);
+  router.get('/summary', controller.getTransferSummary);
   router.get('/my/receipts', allowRoles('CUSTOMER'), controller.listMyReceipts);
   router.get('/reference/:reference/receipt', controller.downloadReceiptByReference);
   router.get('/:id/receipt', validateObjectId('id'), controller.downloadReceipt);
