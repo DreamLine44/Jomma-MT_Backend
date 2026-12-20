@@ -119,7 +119,7 @@ paths:
   /auth/password-reset/request:
     post:
       security: []
-      summary: Request a password reset; responses remain generic and the delivery webhook receives a language hint
+      summary: Request a password reset; responses remain generic and configured email delivery uses the request language
       responses:
         '200': { description: Generic reset acceptance response; delivery failures do not disclose account status }
         '429': { description: Password-reset request rate limit exceeded }

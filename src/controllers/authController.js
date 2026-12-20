@@ -8,6 +8,19 @@ const asyncHandler = require('../utils/asyncHandler');
 const audit = require('../services/auditService');
 const { withTransaction } = require('../services/transactionService');
 
+function passwordResetEmail(token, language) {
+  if (language === 'es') {
+    return {
+      subject: 'Restablece tu contraseña de Jomma-MT',
+      text: `Has solicitado restablecer la contraseña de tu cuenta de Jomma-MT.\n\nTu código de restablecimiento es:\n${token}\n\nEl código vence en 30 minutos y solo se puede usar una vez. Vuelve a Jomma-MT, selecciona «¿Olvidaste tu contraseña?» e introduce el código y tu nueva contraseña.\n\nSi no solicitaste este cambio, puedes ignorar este mensaje.`
+    };
+  }
+  return {
+    subject: 'Reset your Jomma-MT password',
+    text: `You requested a password reset for your Jomma-MT account.\n\nYour password reset code is:\n${token}\n\nThis code expires in 30 minutes and can only be used once. Return to Jomma-MT, choose “Forgot password?”, then enter this code and your new password.\n\nIf you did not request this, you can ignore this email.`
+  };
+}
+
 module.exports = (config) => ({
   registerCustomer: asyncHandler(async (req, res) => {
     if (typeof req.body.name !== 'string' || typeof req.body.email !== 'string' || (req.body.phone !== undefined && typeof req.body.phone !== 'string')) throw new AppError('Name, email and phone must be text values.');
@@ -110,6 +123,28 @@ module.exports = (config) => ({
               signal: AbortSignal.timeout(5000)
             });
             if (!delivery.ok) throw new Error('Webhook returned a non-success status.');
+          } catch {
+            console.warn(`Password reset delivery failed (request ${req.requestId}).`);
+          }
+        } else if (config.resendApiKey && config.passwordResetFromEmail) {
+          try {
+            const language = /^es(?:-|,|;|$)/i.test(String(req.get('accept-language') || '')) ? 'es' : 'en';
+            const email = passwordResetEmail(token, language);
+            const delivery = await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${config.resendApiKey}`,
+                'content-type': 'application/json'
+              },
+              body: JSON.stringify({
+                from: config.passwordResetFromEmail,
+                to: [user.email],
+                subject: email.subject,
+                text: email.text
+              }),
+              signal: AbortSignal.timeout(8000)
+            });
+            if (!delivery.ok) throw new Error('Email provider returned a non-success status.');
           } catch {
             console.warn(`Password reset delivery failed (request ${req.requestId}).`);
           }

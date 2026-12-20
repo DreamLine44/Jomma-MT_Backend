@@ -48,3 +48,51 @@ test('password-reset requests return the same response when delivery fails for a
   assert.equal(active.body.data, undefined);
   assert.equal(deliveredPayload.language, 'es');
 });
+
+test('password-reset requests deliver localized email through Resend without exposing the token in the response', async (t) => {
+  const activeUser = {
+    id: '507f1f77bcf86cd799439011',
+    email: 'active@example.com',
+    status: 'ACTIVE',
+    save: async () => {}
+  };
+  let deliveredRequest;
+  t.mock.method(User, 'findOne', (filter) => ({
+    select: async () => filter.email === activeUser.email ? activeUser : null
+  }));
+  t.mock.method(AuditLog, 'create', async () => []);
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    deliveredRequest = { url, options, payload: JSON.parse(options.body) };
+    return { ok: true };
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use((req, res, next) => {
+    req.requestId = 'reset-resend-test';
+    next();
+  });
+  app.post('/password-reset/request', authController({
+    nodeEnv: 'production',
+    resendApiKey: 're_test_key',
+    passwordResetFromEmail: 'security@example.com'
+  }).requestPasswordReset);
+  app.use(errorHandler);
+
+  const [active, unknown] = await Promise.all([
+    request(app).post('/password-reset/request').set('Accept-Language', 'es').send({ email: activeUser.email }),
+    request(app).post('/password-reset/request').send({ email: 'unknown@example.com' })
+  ]);
+
+  assert.equal(active.status, 200);
+  assert.equal(unknown.status, 200);
+  assert.deepEqual(active.body, unknown.body);
+  assert.equal(active.body.data, undefined);
+  assert.equal(deliveredRequest.url, 'https://api.resend.com/emails');
+  assert.equal(deliveredRequest.options.headers.authorization, 'Bearer re_test_key');
+  assert.deepEqual(deliveredRequest.payload.to, [activeUser.email]);
+  assert.equal(deliveredRequest.payload.from, 'security@example.com');
+  assert.match(deliveredRequest.payload.subject, /restablece tu contraseña/i);
+  assert.match(deliveredRequest.payload.text, /código de restablecimiento/i);
+  assert.match(deliveredRequest.payload.text, /[a-f0-9]{64}/);
+});

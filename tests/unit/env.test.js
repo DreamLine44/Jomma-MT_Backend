@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { loadEnv, validateProductionConfig } = require('../../src/config/env');
 
 function withEnv(values, callback) {
-  const keys = ['MONGODB_URI', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET', 'JWT_ACCESS_EXPIRES_IN', 'NODE_ENV', 'PORT', 'ACCESS_TOKEN_MINUTES', 'REFRESH_TOKEN_DAYS', 'BCRYPT_ROUNDS', 'LOGIN_RATE_LIMIT', 'CORS_ORIGINS'];
+  const keys = ['MONGODB_URI', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET', 'JWT_ACCESS_EXPIRES_IN', 'NODE_ENV', 'PORT', 'ACCESS_TOKEN_MINUTES', 'REFRESH_TOKEN_DAYS', 'BCRYPT_ROUNDS', 'LOGIN_RATE_LIMIT', 'CORS_ORIGINS', 'PASSWORD_RESET_WEBHOOK_URL', 'RESEND_API_KEY', 'PASSWORD_RESET_FROM_EMAIL'];
   const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];
   Object.assign(process.env, values);
@@ -74,13 +74,35 @@ test('warns when the unsupported JWT access expiry variable is configured', () =
   assert.match(warnings.join('\n'), /ACCESS_TOKEN_MINUTES/);
 });
 
-test('requires password-reset delivery configuration for production startup', () => {
+test('requires a valid password-reset delivery provider in production', () => {
   withEnv({
     MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
     JWT_ACCESS_SECRET: 'a'.repeat(40),
     JWT_REFRESH_SECRET: 'b'.repeat(40),
     NODE_ENV: 'production'
   }, () => {
-    assert.throws(() => validateProductionConfig(loadEnv()), /PASSWORD_RESET_WEBHOOK_URL must be configured/);
+    assert.throws(() => validateProductionConfig(loadEnv()), /RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL/);
+  });
+
+  withEnv({
+    MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
+    JWT_ACCESS_SECRET: 'a'.repeat(40),
+    JWT_REFRESH_SECRET: 'b'.repeat(40),
+    NODE_ENV: 'production',
+    RESEND_API_KEY: 're_test_key',
+    PASSWORD_RESET_FROM_EMAIL: 'security@example.com'
+  }, () => {
+    assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
+  });
+
+  withEnv({
+    MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
+    JWT_ACCESS_SECRET: 'a'.repeat(40),
+    JWT_REFRESH_SECRET: 'b'.repeat(40),
+    NODE_ENV: 'production',
+    RESEND_API_KEY: 're_test_key',
+    PASSWORD_RESET_FROM_EMAIL: 'not-an-email'
+  }, () => {
+    assert.throws(loadEnv, /PASSWORD_RESET_FROM_EMAIL must be a valid email address/);
   });
 });

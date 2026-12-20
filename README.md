@@ -11,7 +11,7 @@ Jomma-MT is a backend-first remittance transfer and agent wallet accounting syst
 
 ## Setup
 1. Install Node.js 22.12+ (or 24+) and MongoDB configured as a replica set (or supported sharded cluster). The application refuses to start against a standalone MongoDB server because its financial workflows require multi-document transactions.
-2. Copy `.env.example` to `.env` (or provide variables from the deployment environment) and set a unique random access and refresh secret (32+ characters each), MongoDB URI, and allowed frontend origins. Set `PASSWORD_RESET_WEBHOOK_URL` to an HTTPS delivery endpoint in production; the API refuses to start without it. Shell variables take precedence. The startup loader also supports `.env.local`, `.env.<NODE_ENV>` and `.env.<NODE_ENV>.local`; never commit environment files.
+2. Copy `.env.example` to `.env` (or provide variables from the deployment environment) and set a unique random access and refresh secret (32+ characters each), MongoDB URI, and allowed frontend origins. Production password-reset delivery requires either `RESEND_API_KEY` plus `PASSWORD_RESET_FROM_EMAIL`, or a custom HTTPS `PASSWORD_RESET_WEBHOOK_URL`. For Resend, the sender address must belong to a domain verified with Resend. Shell variables take precedence. The startup loader also supports `.env.local`, `.env.<NODE_ENV>` and `.env.<NODE_ENV>.local`; never commit environment files.
 3. Install: `npm ci` for repeatable deployment installs. The committed lockfile is the source of truth.
 4. Create and verify required database indexes: `npm run db:indexes` (automatic index creation is disabled in every environment; the API refuses to start if a required unique index is missing or outdated).
 5. Create the first Super Admin: `npm run seed:admin -- "Uncle Name" admin@example.com "A-Strong-Password-Here"`. For environment bootstrap, set `ADMI_NAME`, `ADMI_EMAIL`, and `ADMI_PASSWORD`; a configured `ADMI_NAME` is synchronized to the existing Super Admin on the next startup.
@@ -33,7 +33,8 @@ This backend is prepared as a separate Railway service using the repository-root
    - `NODE_ENV=production`
    - `MONGODB_URI`: a MongoDB replica-set or supported sharded-cluster URI. MongoDB Atlas is suitable when network access permits this Railway service.
    - `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET`: different, cryptographically random values of at least 32 characters each.
-   - `PASSWORD_RESET_WEBHOOK_URL`: an HTTPS delivery endpoint; production startup intentionally fails without it.
+   - `RESEND_API_KEY` and `PASSWORD_RESET_FROM_EMAIL`: create a Resend API key and verify the sender domain in Resend first. The sender must be an address on that verified domain. These two variables replace the need to create a custom webhook URL.
+   - Alternatively, `PASSWORD_RESET_WEBHOOK_URL` may point to a trusted HTTPS webhook that accepts the documented reset payload. Production startup requires either the Resend pair or this webhook.
    - `ADMI_NAME`, `ADMI_EMAIL`, and `ADMI_PASSWORD`: use these for the initial Super Admin bootstrap. The password must be 12–72 UTF-8 bytes. After the first successful bootstrap, remove all three variables. The service synchronizes the configured password at every start while these values remain set.
    - `CORS_ORIGINS`: after the frontend Railway domain exists, set this to that exact origin, such as `https://your-frontend.up.railway.app` (no path or wildcard). Multiple origins may be comma-separated.
    - Optional receipt branding: `BUSINESS_NAME`, `BUSINESS_PHONE`, and `BUSINESS_ADDRESS`.
@@ -54,7 +55,7 @@ Keep the backend at one replica until rate limiting uses a shared store; current
 - Each ledger transaction uses debit/credit lines in the same currency. Ledger entries are not exposed through mutation endpoints.
 - Sender-side agents are recorded separately from recipient-side assigned agents. Both can download the approved transfer's PDF receipt; the customer account that submitted it can also download it. The receipt shows sender/recipient details, reference, both agents, amounts, exchange rate, dates and current status.
 - Receipt PDFs honor `Accept-Language: es` for Spanish labels and preserve Spanish accents; without that header they are generated in English.
-- Password-reset webhook payloads include a `language` hint (`en` or `es`) derived from `Accept-Language` so the delivery service can select the matching message template.
+- Password reset is sent directly through Resend when `RESEND_API_KEY` and `PASSWORD_RESET_FROM_EMAIL` are configured. Email text is localized using the `Accept-Language` hint. A custom webhook remains available as an alternative and receives the same `language` hint (`en` or `es`).
 - Amounts are stored as integer minor units. EUR, GBP and GMD are kept in separate wallets.
 - Administrators manage configured exchange-rate records. Customers and agents use the latest active rate; only a Super Admin or an Admin explicitly granted `TRANSFERS_OVERRIDE_PRICING` can override the rate or payout amount; every override requires a reason. The applied values are snapshotted and reviewed before approval. Automatic rate feeds are not included.
 

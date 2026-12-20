@@ -1,4 +1,6 @@
 const required = ['MONGODB_URI', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET'];
+const { isValidEmail } = require('../validators/commonValidators');
+
 function loadEnv() {
   const missing = required.filter((key) => !process.env[key]);
   if (missing.length) throw new Error(`Missing required environment variables: ${missing.join(', ')}`);
@@ -31,12 +33,21 @@ function loadEnv() {
       throw new Error('PASSWORD_RESET_WEBHOOK_URL must be a valid HTTP(S) URL; production requires HTTPS.');
     }
   }
-  return { port, mongoUri: process.env.MONGODB_URI, accessSecret: process.env.JWT_ACCESS_SECRET, refreshSecret: process.env.JWT_REFRESH_SECRET, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, passwordResetWebhookUrl: passwordResetWebhookUrl || null, corsOrigins: (process.env.CORS_ORIGINS || '').split(',').map(x => x.trim()).filter(Boolean), businessName: process.env.BUSINESS_NAME || 'Jomma-MT', businessPhone: process.env.BUSINESS_PHONE || '', businessAddress: process.env.BUSINESS_ADDRESS || '', nodeEnv };
+  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+  const passwordResetFromEmail = (process.env.PASSWORD_RESET_FROM_EMAIL || '').trim();
+  if (Boolean(resendApiKey) !== Boolean(passwordResetFromEmail)) {
+    throw new Error('RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL must be configured together.');
+  }
+  if (passwordResetFromEmail && !isValidEmail(passwordResetFromEmail)) {
+    throw new Error('PASSWORD_RESET_FROM_EMAIL must be a valid email address.');
+  }
+  return { port, mongoUri: process.env.MONGODB_URI, accessSecret: process.env.JWT_ACCESS_SECRET, refreshSecret: process.env.JWT_REFRESH_SECRET, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, passwordResetWebhookUrl: passwordResetWebhookUrl || null, resendApiKey: resendApiKey || null, passwordResetFromEmail: passwordResetFromEmail || null, corsOrigins: (process.env.CORS_ORIGINS || '').split(',').map(x => x.trim()).filter(Boolean), businessName: process.env.BUSINESS_NAME || 'Jomma-MT', businessPhone: process.env.BUSINESS_PHONE || '', businessAddress: process.env.BUSINESS_ADDRESS || '', nodeEnv };
 }
 
 function validateProductionConfig(config) {
-  if (config.nodeEnv === 'production' && !config.passwordResetWebhookUrl) {
-    throw new Error('PASSWORD_RESET_WEBHOOK_URL must be configured in production so password resets can be delivered.');
+  const hasResendDelivery = Boolean(config.resendApiKey && config.passwordResetFromEmail);
+  if (config.nodeEnv === 'production' && !config.passwordResetWebhookUrl && !hasResendDelivery) {
+    throw new Error('Configure RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL, or PASSWORD_RESET_WEBHOOK_URL, so production password resets can be delivered.');
   }
 }
 
