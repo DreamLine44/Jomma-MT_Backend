@@ -1,0 +1,191 @@
+const { isValidEmail, isValidObjectId } = require('../validators/commonValidators');
+const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
+const jwt = require('jsonwebtoken');
+const User = require('../models/User');
+const AppError = require('../utils/AppError');
+const asyncHandler = require('../utils/asyncHandler');
+const audit = require('../services/auditService');
+const { withTransaction } = require('../services/transactionService');
+
+module.exports = (config) => ({
+  registerCustomer: asyncHandler(async (req, res) => {
+    if (typeof req.body.name !== 'string' || typeof req.body.email !== 'string' || (req.body.phone !== undefined && typeof req.body.phone !== 'string')) throw new AppError('Name, email and phone must be text values.');
+    const name = req.body.name.trim();
+    const email = req.body.email.trim().toLowerCase();
+    const phone = (req.body.phone || '').trim();
+    const password = req.body.password;
+    if (!name || name.length > 100 || !email || email.length > 254 || !isValidEmail(email) || phone.length > 30 || typeof password !== 'string' || password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) {
+      throw new AppError('Provide a valid name, email, optional phone, and password (at least 12 characters, maximum 72 UTF-8 bytes).');
+    }
+    const created = await withTransaction(async (session) => {
+      const user = (await User.create([{
+        name, email, phone: phone || undefined, passwordHash: await bcrypt.hash(password, config.bcryptRounds), role: 'CUSTOMER'
+      }], { session }))[0];
+      await audit({ ip: req.ip }, 'CUSTOMER_REGISTERED', 'User', user.id, null, { name: user.name, email: user.email }, null, session);
+      return { id: user.id, name: user.name, email: user.email, role: user.role };
+    });
+    res.status(201).json({ success: true, data: created });
+  }),
+  login: asyncHandler(async (req, res) => {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = req.body.password;
+    if (!email || email.length > 254 || typeof password !== 'string' || Buffer.byteLength(password, 'utf8') > 72) {
+      throw new AppError('A valid email and password (maximum 72 UTF-8 bytes) are required.');
+    }
+    const candidate = await User.findOne({ email }).select('+passwordHash');
+    if (!candidate || candidate.status !== 'ACTIVE' || !(await candidate.verifyPassword(password))) {
+      throw new AppError('Email or password is incorrect.', 401, 'INVALID_CREDENTIALS');
+    }
+
+    const tokens = await withTransaction(async (session) => {
+      const user = await User.findOne({ _id: candidate._id, status: 'ACTIVE' }).session(session);
+      if (!user) throw new AppError('Account is unavailable.', 401);
+      const refreshToken = crypto.randomBytes(48).toString('hex');
+      user.refreshTokenVersion = (user.refreshTokenVersion || 0) + 1;
+      const refreshTokenDigest = crypto.createHmac('sha256', config.refreshSecret).update(refreshToken).digest('hex');
+      user.refreshTokenHash = await bcrypt.hash(refreshTokenDigest, config.bcryptRounds);
+      user.refreshTokenExpiresAt = new Date(Date.now() + config.refreshDays * 86400000);
+      user.lastLoginAt = new Date();
+      await user.save({ session });
+      await audit({ authUser: user, ip: req.ip }, 'AUTH_LOGIN', 'User', user.id, null, { lastLoginAt: user.lastLoginAt }, null, session);
+      return {
+        accessToken: jwt.sign({ sub: user.id, ver: user.refreshTokenVersion }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' }),
+        refreshToken,
+        user: { id: user.id, name: user.name, email: user.email, role: user.role, permissions: user.permissions }
+      };
+    });
+    res.json({ success: true, data: tokens });
+  }),
+  refreshSession: asyncHandler(async (req, res) => {
+    const { userId, refreshToken } = req.body;
+    if (!isValidObjectId(userId) || typeof refreshToken !== 'string' || !/^[a-f0-9]{96}$/i.test(refreshToken)) {
+      throw new AppError('A valid userId and refreshToken are required.');
+    }
+    const pair = await withTransaction(async (session) => {
+      const user = await User.findById(userId).select('+refreshTokenHash +refreshTokenExpiresAt').session(session);
+      if (!user || user.status !== 'ACTIVE' || !user.refreshTokenHash || !user.refreshTokenExpiresAt || user.refreshTokenExpiresAt <= new Date() || !(await bcrypt.compare(crypto.createHmac('sha256', config.refreshSecret).update(refreshToken).digest('hex'), user.refreshTokenHash))) {
+        throw new AppError('Refresh token is invalid, expired or revoked.', 401, 'INVALID_REFRESH_TOKEN');
+      }
+      const next = crypto.randomBytes(48).toString('hex');
+      const nextDigest = crypto.createHmac('sha256', config.refreshSecret).update(next).digest('hex');
+      user.refreshTokenHash = await bcrypt.hash(nextDigest, config.bcryptRounds);
+      user.refreshTokenExpiresAt = new Date(Date.now() + config.refreshDays * 86400000);
+      user.refreshTokenVersion++;
+      await user.save({ session });
+      await audit({ authUser: user, ip: req.ip }, 'AUTH_REFRESH', 'User', user.id, null, { refreshTokenRotated: true }, null, session);
+      return { id: user.id, refreshToken: next, version: user.refreshTokenVersion };
+    });
+    const accessToken = jwt.sign({ sub: pair.id, ver: pair.version }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' });
+    res.json({ success: true, data: { accessToken, refreshToken: pair.refreshToken, expiresIn: config.accessMinutes * 60 } });
+  }),
+  requestPasswordReset: asyncHandler(async (req, res) => {
+    const rawEmail = req.body.email;
+    const email = typeof rawEmail === 'string' && rawEmail.length <= 254
+      ? rawEmail.trim().toLowerCase()
+      : '';
+    let resetToken = null;
+    if (email && isValidEmail(email)) {
+      const user = await User.findOne({ email }).select('+passwordResetHash +passwordResetExpiresAt');
+      if (user && user.status === 'ACTIVE') {
+        const token = crypto.randomBytes(32).toString('hex');
+        resetToken = token;
+        user.passwordResetHash = crypto.createHash('sha256').update(token).digest('hex');
+        user.passwordResetExpiresAt = new Date(Date.now() + 30 * 60 * 1000);
+        await user.save();
+        await audit({ authUser: user, ip: req.ip }, 'AUTH_PASSWORD_RESET_REQUESTED', 'User', user.id, null, { expiresInMinutes: 30 }, null);
+
+        if (config.passwordResetWebhookUrl) {
+          try {
+            const delivery = await fetch(config.passwordResetWebhookUrl, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                userId: user.id,
+                email: user.email,
+                token,
+                expiresAt: user.passwordResetExpiresAt,
+                language: /^es(?:-|,|;|$)/i.test(String(req.get('accept-language') || '')) ? 'es' : 'en'
+              }),
+              signal: AbortSignal.timeout(5000)
+            });
+            if (!delivery.ok) throw new Error('Webhook returned a non-success status.');
+          } catch {
+            console.warn(`Password reset delivery failed (request ${req.requestId}).`);
+          }
+        } else if (config.nodeEnv === 'production') {
+          console.warn(`Password reset delivery is not configured (request ${req.requestId}).`);
+        }
+      }
+    }
+    res.json({
+      success: true,
+      message: 'If an active account exists for that email, password reset instructions will be sent.',
+      ...(config.nodeEnv !== 'production' && resetToken ? { data: { resetToken } } : {})
+    });
+  }),
+  confirmPasswordReset: asyncHandler(async (req, res) => {
+    const token = req.body.token;
+    const newPassword = req.body.newPassword;
+    if (typeof token !== 'string' || !/^[a-f0-9]{64}$/i.test(token) ||
+      typeof newPassword !== 'string' || newPassword.length < 12 || Buffer.byteLength(newPassword, 'utf8') > 72) {
+      throw new AppError('A valid reset token and new password are required.');
+    }
+    const digest = crypto.createHash('sha256').update(token).digest('hex');
+
+    await withTransaction(async (session) => {
+      const current = await User.findOne({
+        passwordResetHash: digest,
+        passwordResetExpiresAt: { $gt: new Date() },
+        status: 'ACTIVE'
+      }).select('+passwordHash +passwordResetHash +passwordResetExpiresAt').session(session);
+      if (!current) {
+        throw new AppError('Password reset token is invalid or expired.', 400, 'INVALID_RESET_TOKEN');
+      }
+      current.passwordHash = await bcrypt.hash(newPassword, config.bcryptRounds);
+      current.passwordResetHash = undefined;
+      current.passwordResetExpiresAt = undefined;
+      current.refreshTokenHash = undefined;
+      current.refreshTokenExpiresAt = undefined;
+      current.refreshTokenVersion++;
+      await current.save({ session });
+      await audit({ authUser: current, ip: req.ip }, 'AUTH_PASSWORD_RESET_COMPLETED', 'User', current.id, null, { allSessionsRevoked: true }, null, session);
+    });
+    res.json({ success: true, message: 'Password reset. Please log in again.' });
+  }),
+  logout: asyncHandler(async (req, res) => {
+    await withTransaction(async (session) => {
+      await User.updateOne({ _id: req.user._id }, { $unset: { refreshTokenHash: 1, refreshTokenExpiresAt: 1 }, $inc: { refreshTokenVersion: 1 } }, { session });
+      await audit(req, 'AUTH_LOGOUT', 'User', req.user.id, null, { refreshTokenRevoked: true }, null, session);
+    });
+    res.json({ success: true, message: 'Logged out.' });
+  }),
+  changePassword: asyncHandler(async (req, res) => {
+    const currentPassword = req.body.currentPassword;
+    const newPassword = req.body.newPassword;
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' ||
+      newPassword.length < 12 || Buffer.byteLength(newPassword, 'utf8') > 72 ||
+      Buffer.byteLength(currentPassword, 'utf8') > 72) {
+      throw new AppError('A valid current password and a new password of at least 12 characters (maximum 72 UTF-8 bytes) are required.');
+    }
+
+    await withTransaction(async (session) => {
+      const user = await User.findById(req.user._id).select('+passwordHash').session(session);
+      if (!user || !(await user.verifyPassword(currentPassword))) {
+        throw new AppError('Current password is incorrect.', 401, 'INVALID_CREDENTIALS');
+      }
+      user.passwordHash = await bcrypt.hash(newPassword, config.bcryptRounds);
+      user.refreshTokenHash = undefined;
+      user.refreshTokenExpiresAt = undefined;
+      user.refreshTokenVersion++;
+      await user.save({ session });
+      await audit(req, 'AUTH_PASSWORD_CHANGED', 'User', user.id, null, { allSessionsRevoked: true }, null, session);
+    });
+
+    res.json({ success: true, message: 'Password changed. All existing sessions were revoked.' });
+  }),
+  getCurrentUser: (req, res) => res.json({
+    success: true,
+    data: { id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role, permissions: req.user.permissions }
+  })
+});

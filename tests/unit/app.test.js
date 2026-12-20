@@ -1,0 +1,113 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const request = require('supertest');
+const mongoose = require('mongoose');
+const { createApp } = require('../../src/app');
+
+async function withConnection(db, callback) {
+  const originalReadyState = mongoose.connection.readyState;
+  const originalDb = Object.getOwnPropertyDescriptor(mongoose.connection, 'db');
+  Object.defineProperty(mongoose.connection, 'db', { configurable: true, value: db });
+  mongoose.connection.readyState = 1;
+
+  try {
+    return await callback();
+  } finally {
+    mongoose.connection.readyState = originalReadyState;
+    if (originalDb) Object.defineProperty(mongoose.connection, 'db', originalDb);
+    else delete mongoose.connection.db;
+  }
+}
+
+test('creates an Express app with liveness and request-id responses', async () => {
+  const app = createApp({
+    nodeEnv: 'test',
+    corsOrigins: [],
+    loginRateLimit: 10
+  });
+
+  const response = await request(app).get('/health/live');
+
+  assert.equal(response.status, 200);
+  assert.equal(response.body.status, 'alive');
+  assert.match(response.headers['x-request-id'], /^[A-Za-z0-9._-]{1,128}$/);
+});
+
+test('reports the API as not ready while MongoDB is disconnected', async () => {
+  const app = createApp({
+    nodeEnv: 'test',
+    corsOrigins: [],
+    loginRateLimit: 10
+  });
+  const originalReadyState = mongoose.connection.readyState;
+  mongoose.connection.readyState = 0;
+
+  try {
+    const response = await request(app).get('/health');
+
+    assert.equal(response.status, 503);
+    assert.equal(response.body.status, 'not_ready');
+    assert.equal(response.body.database, 'disconnected');
+  } finally {
+    mongoose.connection.readyState = originalReadyState;
+  }
+});
+
+test('limits password-reset requests independently of the general API limit', async () => {
+  const app = createApp({
+    nodeEnv: 'test',
+    corsOrigins: [],
+    loginRateLimit: 10
+  });
+  const statuses = [];
+
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const response = await request(app)
+      .post('/api/v1/auth/password-reset/request')
+      .send({ email: '' });
+    statuses.push(response.status);
+  }
+
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200, 429]);
+});
+
+test('reports readiness only after MongoDB responds to a ping', async () => {
+  const app = createApp({
+    nodeEnv: 'test',
+    corsOrigins: [],
+    loginRateLimit: 10
+  });
+
+  await withConnection({
+    admin: () => ({ command: async command => {
+      assert.deepEqual(command, { ping: 1 });
+      return { ok: 1 };
+    } })
+  }, async () => {
+    const response = await request(app).get('/health');
+
+    assert.equal(response.status, 200);
+    assert.equal(response.body.status, 'ready');
+    assert.equal(response.body.database, 'connected');
+  });
+});
+
+test('bounds readiness checks when a MongoDB ping does not respond', async () => {
+  const app = createApp({
+    nodeEnv: 'test',
+    corsOrigins: [],
+    loginRateLimit: 10
+  });
+
+  await withConnection({
+    admin: () => ({ command: async (_command, { signal }) => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('Database ping aborted.')), { once: true });
+    }) })
+  }, async () => {
+    const response = await request(app).get('/health').timeout({ response: 3500 });
+
+    assert.equal(response.status, 503);
+    assert.equal(response.body.status, 'not_ready');
+    assert.equal(response.body.database, 'unavailable');
+  });
+});

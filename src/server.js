@@ -1,0 +1,34 @@
+const mongoose = require('mongoose');
+const { loadEnv, validateProductionConfig } = require('./config/env');
+const { loadEnvironmentFiles } = require('./config/loadEnvironment');
+const { connectDatabase } = require('./config/database');
+const { createApp } = require('./app');
+const { ensureEnvironmentSuperAdmin } = require('./services/bootstrapAdmin');
+
+loadEnvironmentFiles();
+async function start() {
+  const config = loadEnv();
+  validateProductionConfig(config);
+  await connectDatabase(config.mongoUri);
+  await ensureEnvironmentSuperAdmin(config);
+  const server = createApp(config).listen(config.port, () => console.log(`API listening on port ${config.port}`));
+  server.on('error', (error) => {
+    console.error('HTTP server failed:', error.message);
+    process.exit(1);
+  });
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`${signal} received. Shutting down...`);
+    const forceTimer = setTimeout(() => process.exit(1), 10000);
+    forceTimer.unref();
+    server.close(async (error) => {
+      if (error) console.error('HTTP server close failed:', error.message);
+      await mongoose.disconnect().catch((dbError) => console.error('MongoDB disconnect failed:', dbError.message));
+      process.exit(error ? 1 : 0);
+    });
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM')); process.on('SIGINT', () => shutdown('SIGINT'));
+}
+start().catch((err) => { console.error('Startup failed:', err.message); process.exit(1); });
