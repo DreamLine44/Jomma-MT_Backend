@@ -97,6 +97,39 @@ test('password-reset requests deliver localized email through Resend without exp
   assert.match(deliveredRequest.payload.text, /[a-f0-9]{64}/);
 });
 
+test('pending accounts can request password recovery without being activated', async (t) => {
+  const pendingUser = {
+    id: '507f1f77bcf86cd799439012',
+    email: 'pending@example.com',
+    status: 'PENDING',
+    save: async () => {}
+  };
+  let deliveredPayload;
+  t.mock.method(User, 'findOne', (filter) => ({
+    select: async () => filter.email === pendingUser.email ? pendingUser : null
+  }));
+  t.mock.method(AuditLog, 'create', async () => []);
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    deliveredPayload = JSON.parse(options.body);
+    return { ok: true };
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use((req, res, next) => { req.requestId = 'pending-reset-test'; next(); });
+  app.post('/password-reset/request', authController({
+    nodeEnv: 'production',
+    passwordResetWebhookUrl: 'https://reset.example.test'
+  }).requestPasswordReset);
+  app.use(errorHandler);
+
+  const response = await request(app).post('/password-reset/request').send({ email: pendingUser.email });
+  assert.equal(response.status, 200);
+  assert.equal(deliveredPayload.email, pendingUser.email);
+  assert.equal(deliveredPayload.token.length, 64);
+  assert.equal(pendingUser.status, 'PENDING');
+});
+
 test('password-reset requests return an explicit service-unavailable response when production delivery is not configured', async (t) => {
   t.mock.method(console, 'error', () => {});
   const app = express();

@@ -1,4 +1,4 @@
-const { isValidEmail, isValidObjectId, isValidPassword } = require('../validators/commonValidators');
+const { isValidEmail, isValidObjectId, isValidPassword, isValidPhone } = require('../validators/commonValidators');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
@@ -47,12 +47,20 @@ module.exports = (config) => ({
       throw new AppError('A valid email and password (maximum 72 UTF-8 bytes) are required.');
     }
     const candidate = await User.findOne({ email }).select('+passwordHash +invitationAccepted');
-    const canSignIn = candidate && (
-      candidate.status === 'ACTIVE' ||
-      (candidate.status === 'PENDING' && candidate.invitationAccepted === true)
-    );
-    if (!canSignIn || !(await candidate.verifyPassword(password))) {
+    if (!candidate || !(await candidate.verifyPassword(password))) {
       throw new AppError('Email or password is incorrect.', 401, 'INVALID_CREDENTIALS');
+    }
+    if (candidate.status === 'SUSPENDED') {
+      throw new AppError('This account is suspended. Contact your system administrator.', 403, 'ACCOUNT_SUSPENDED');
+    }
+    if (candidate.status === 'DISABLED') {
+      throw new AppError('This account is disabled. Contact your system administrator.', 403, 'ACCOUNT_DISABLED');
+    }
+    if (candidate.status === 'PENDING' && candidate.invitationAccepted !== true) {
+      throw new AppError('This invitation must be accepted before sign-in.', 401, 'INVITATION_REQUIRED');
+    }
+    if (candidate.status !== 'ACTIVE' && candidate.status !== 'PENDING') {
+      throw new AppError('Account is unavailable.', 401, 'ACCOUNT_UNAVAILABLE');
     }
 
     const tokens = await withTransaction(async (session) => {
@@ -74,7 +82,7 @@ module.exports = (config) => ({
       return {
         accessToken: jwt.sign({ sub: user.id, ver: user.refreshTokenVersion }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' }),
         refreshToken,
-        user: { id: user.id, name: user.name, email: user.email, role: user.role, permissions: user.permissions, status: user.status }
+        user: { id: user.id, name: user.name, email: user.email, phone: user.phone || '', role: user.role, permissions: user.permissions, status: user.status }
       };
     });
     res.json({ success: true, data: tokens });
@@ -113,7 +121,7 @@ module.exports = (config) => ({
     let resetToken = null;
     if (email && isValidEmail(email)) {
       const user = await User.findOne({ email }).select('+passwordResetHash +passwordResetExpiresAt');
-      if (user && user.status === 'ACTIVE') {
+      if (user && ['ACTIVE', 'PENDING'].includes(user.status)) {
         const token = crypto.randomBytes(32).toString('hex');
         resetToken = token;
         user.passwordResetHash = crypto.createHash('sha256').update(token).digest('hex');
@@ -168,7 +176,7 @@ module.exports = (config) => ({
     }
     res.json({
       success: true,
-      message: 'If an active account exists for that email, password reset instructions will be sent.',
+      message: 'If an active or pending account exists for that email, password reset instructions will be sent.',
       ...(config.nodeEnv !== 'production' && resetToken ? { data: { resetToken } } : {})
     });
   }),
@@ -185,7 +193,7 @@ module.exports = (config) => ({
       const current = await User.findOne({
         passwordResetHash: digest,
         passwordResetExpiresAt: { $gt: new Date() },
-        status: 'ACTIVE'
+        status: { $in: ['ACTIVE', 'PENDING'] }
       }).select('+passwordHash +passwordResetHash +passwordResetExpiresAt').session(session);
       if (!current) {
         throw new AppError('Password reset token is invalid or expired.', 400, 'INVALID_RESET_TOKEN');
@@ -228,33 +236,47 @@ module.exports = (config) => ({
       user.refreshTokenHash = undefined;
       user.refreshTokenExpiresAt = undefined;
       user.refreshTokenVersion++;
+      activatedPendingAccount = user.status === 'PENDING' && user.invitationAccepted === true;
+      if (activatedPendingAccount) user.status = 'ACTIVE';
       await user.save({ session });
-      await audit(req, 'AUTH_PASSWORD_CHANGED', 'User', user.id, null, { allSessionsRevoked: true }, null, session);
+      await audit(req, 'AUTH_PASSWORD_CHANGED', 'User', user.id, null, {
+        allSessionsRevoked: true,
+        ...(activatedPendingAccount ? { accountActivated: true, status: 'ACTIVE' } : {})
+      }, null, session);
     });
 
-    res.json({ success: true, message: 'Password changed. All existing sessions were revoked.' });
+    res.json({
+      success: true,
+      message: 'Password changed. All existing sessions were revoked.',
+      ...(activatedPendingAccount ? { data: { accountActivated: true, status: 'ACTIVE' } } : {})
+    });
   }),
   updateProfile: asyncHandler(async (req, res) => {
     if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) ||
-      Object.keys(req.body).some(key => key !== 'name')) {
-      throw new AppError('Only your display name can be changed here.');
+      Object.keys(req.body).some(key => !['name','phone'].includes(key))) {
+      throw new AppError('Only your display name and phone number can be changed here.');
     }
     const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
     if (!name || name.length > 100) throw new AppError('Provide a name of 1–100 characters.');
+    const phone = typeof req.body.phone === 'string' ? req.body.phone.trim() : '';
+    if (!isValidPhone(phone)) throw new AppError('Phone number must be 30 characters or fewer and contain only numbers and + ( ) . - characters.');
 
     const profile = await withTransaction(async session => {
       const user = await User.findById(req.user._id).session(session);
       if (!user || !['ACTIVE', 'PENDING'].includes(user.status)) {
         throw new AppError('Account is unavailable.', 404);
       }
-      const before = { name: user.name };
+      const before = { name: user.name, phone: user.phone || '' };
       user.name = name;
+      if (phone) user.phone = phone;
+      else user.phone = undefined;
       await user.save({ session });
-      await audit(req, 'USER_PROFILE_UPDATED', 'User', user.id, before, { name: user.name }, null, session);
+      await audit(req, 'USER_PROFILE_UPDATED', 'User', user.id, before, { name: user.name, phone: user.phone || '' }, null, session);
       return {
         id: user.id,
         name: user.name,
         email: user.email,
+        phone: user.phone || '',
         role: user.role,
         permissions: user.permissions,
         status: user.status
@@ -264,7 +286,38 @@ module.exports = (config) => ({
   }),
   getCurrentUser: (req, res) => res.json({
     success: true,
-    data: { id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role, permissions: req.user.permissions, status: req.user.status }
+    data: { id: req.user.id, name: req.user.name, email: req.user.email, phone: req.user.phone || '', role: req.user.role, permissions: req.user.permissions, status: req.user.status }
+  }),
+  activateAccount: asyncHandler(async (req, res) => {
+    let activated;
+    await withTransaction(async (session) => {
+      const user = await User.findById(req.user._id).select('+invitationAccepted').session(session);
+      if (!user) throw new AppError('Account is unavailable.', 404);
+      if (user.status === 'ACTIVE') {
+        activated = user;
+        return;
+      }
+      if (user.status !== 'PENDING' || user.invitationAccepted !== true) {
+        throw new AppError('This account cannot be activated here.', 409, 'ACCOUNT_ACTIVATION_NOT_AVAILABLE');
+      }
+      user.status = 'ACTIVE';
+      await user.save({ session });
+      await audit(req, 'USER_ACCOUNT_ACTIVATED', 'User', user.id, { status: 'PENDING' }, { status: 'ACTIVE' }, null, session);
+      activated = user;
+    });
+    res.json({
+      success: true,
+      message: 'Account activated.',
+      data: {
+        id: activated.id,
+        name: activated.name,
+        email: activated.email,
+        phone: activated.phone || '',
+        role: activated.role,
+        permissions: activated.permissions,
+        status: activated.status
+      }
+    });
   }),
   acceptInvitation: asyncHandler(async (req, res) => {
     const { token, newPassword } = req.body;
@@ -309,7 +362,7 @@ module.exports = (config) => ({
 
     res.json({
       success: true,
-      message: 'Invitation accepted. You can sign in now; an administrator must approve your account before you can process transactions.',
+      message: 'Invitation accepted. Sign in with the initial password, then change your password to activate the account.',
       data: {
         name: acceptedUser.name,
         email: acceptedUser.email,

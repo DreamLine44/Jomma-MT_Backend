@@ -306,7 +306,7 @@ test('legacy disabled accounts without an invitation flag can be reactivated', a
   assert.equal(member.status, 'ACTIVE');
 });
 
-test('administrator can approve a member after invitation acceptance', async t => {
+test('administrator cannot approve a pending member after invitation acceptance', async t => {
   mockTransaction(t);
   const member = {
     _id: '507f191e810c19729de860ea',
@@ -328,7 +328,7 @@ test('administrator can approve a member after invitation acceptance', async t =
   )).post('/users/507f191e810c19729de860ea/status')
     .send({ status: 'ACTIVE', reason: 'Approve accepted member' });
 
-  assert.equal(response.status, 200);
-  assert.equal(response.body.data.status, 'ACTIVE');
-  assert.equal(member.status, 'ACTIVE');
+  assert.equal(response.status, 409);
+  assert.equal(response.body.error.code, 'MEMBER_SELF_ACTIVATION_REQUIRED');
+  assert.equal(member.status, 'PENDING');
 });
