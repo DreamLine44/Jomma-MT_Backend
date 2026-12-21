@@ -72,6 +72,17 @@ module.exports = (config) => ({
       const agents = await User.find({ role: 'AGENT' })
         .select('name email phone status').sort({ name: 1 }).session(session);
       const agentIds = agents.map(agent => agent._id);
+      const existingWallets = await Wallet.find({ agent: { $in: agentIds } }).session(session);
+      const existingPairs = new Set(existingWallets.map(wallet => `${wallet.agent}:${wallet.currency}`));
+      const missingWalletDocuments = [];
+      for (const agent of agents) {
+        for (const currency of CURRENCIES) {
+          if (!existingPairs.has(`${agent._id}:${currency}`)) missingWalletDocuments.push({ agent: agent._id, currency });
+        }
+      }
+      if (missingWalletDocuments.length) {
+        await Wallet.create(missingWalletDocuments, { session, ordered: true });
+      }
       const wallets = await Wallet.find({ agent: { $in: agentIds } }).sort({ currency: 1 }).session(session);
       const pending = await WalletFunding.aggregate([
         { $match: { agent: { $in: agentIds }, status: 'PENDING_CONFIRMATION' } },
@@ -193,13 +204,14 @@ module.exports = (config) => ({
           }
         }
 
-        const agentLock = await User.updateOne({ _id: agentId, role: 'AGENT' }, { $inc: { financialActivityVersion: 1 } }, { session });
-        if (agentLock.modifiedCount !== 1) throw new AppError('Agent account not found.', 404);
-        const wallet = await Wallet.findOne({ agent: agentId, currency }).session(session);
-        if (!wallet) throw new AppError('Agent wallet not found.', 404);
+        const agentLock = await User.updateOne({ _id: agentId, role: 'AGENT', status: 'ACTIVE' }, { $inc: { financialActivityVersion: 1 } }, { session });
+        if (agentLock.modifiedCount !== 1) throw new AppError('The selected agent is no longer active.', 409);
+        let wallet = await Wallet.findOne({ agent: agentId, currency }).session(session);
+        if (!wallet) wallet = (await Wallet.create([{ agent: agentId, currency }], { session, ordered: true }))[0];
 
         if (normalizedDirection === 'CREDIT') {
-          if (wallet.availableMinor > Number.MAX_SAFE_INTEGER - amountMinor) throw new AppError('The adjusted wallet balance would exceed the supported limit.', 409);
+          const totalBalance = (wallet.availableMinor || 0) + (wallet.reservedMinor || 0);
+          if (!Number.isSafeInteger(totalBalance) || totalBalance > Number.MAX_SAFE_INTEGER - amountMinor) throw new AppError('The adjusted wallet balance would exceed the supported limit.', 409);
           wallet.availableMinor += amountMinor;
         } else {
           if (wallet.availableMinor < amountMinor) throw new AppError('The wallet does not have enough available balance for this adjustment.', 409);

@@ -227,6 +227,7 @@ module.exports = (config) => ({
       throw new AppError('A valid current password and a new password of at least 12 characters (maximum 72 UTF-8 bytes) are required.');
     }
 
+    let activatedPendingAccount = false;
     await withTransaction(async (session) => {
       const user = await User.findById(req.user._id).select('+passwordHash').session(session);
       if (!user || !(await user.verifyPassword(currentPassword))) {
@@ -365,7 +366,7 @@ module.exports = (config) => ({
 
     res.json({
       success: true,
-      message: 'Invitation accepted. Sign in with the initial password, then change your password to activate the account.',
+      message: 'Invitation accepted. Sign in with the password you chose, then activate the account from Account Security.',
       data: {
         name: acceptedUser.name,
         email: acceptedUser.email,
