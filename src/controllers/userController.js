@@ -95,7 +95,7 @@ module.exports = (config) => ({
   }),
   updatePendingUser: asyncHandler(async(req,res)=>{
     if(!isValidObjectId(req.params.id))throw new AppError('Invalid user ID.');
-    const allowedFields=['name','email','phone','reason'];
+    const allowedFields=['name','email','phone','reason','password','passwordConfirm'];
     if(!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!allowedFields.includes(key))) {
       throw new AppError('Only the name, email, phone and reason can be changed for a pending member.');
     }
@@ -103,6 +103,10 @@ module.exports = (config) => ({
     const cleanEmail=typeof req.body.email==='string'?req.body.email.trim().toLowerCase():'';
     const cleanPhone=typeof req.body.phone==='string'?req.body.phone.trim():'';
     const reason=typeof req.body.reason==='string'?req.body.reason.trim():'';
+    const password=typeof req.body.password==='string'?req.body.password:'';
+    const passwordConfirm=typeof req.body.passwordConfirm==='string'?req.body.passwordConfirm:'';
+    if((password||passwordConfirm)&&password!==passwordConfirm)throw new AppError('Initial passwords do not match.');
+    if(password&&!isValidTemporaryPassword(password))throw new AppError('Initial password must be at least 7 characters and include a letter, with no more than 72 UTF-8 bytes.');
     if(!cleanName||cleanName.length>100||!isValidEmail(cleanEmail)||
       (req.body.phone!==undefined&&!isValidPhone(cleanPhone))||
       reason.length<5||reason.length>500) {
@@ -127,11 +131,14 @@ module.exports = (config) => ({
           member.invitationTokenHash=undefined;
           member.invitationExpiresAt=undefined;
         }
+        if(password){
+          member.passwordHash=await bcrypt.hash(password,config.bcryptRounds);
+        }
         member.refreshTokenVersion++;
         member.refreshTokenHash=undefined;
         member.refreshTokenExpiresAt=undefined;
         await member.save({session});
-        const after={name:member.name,email:member.email,phone:member.phone||'',invitationNeedsResend};
+        const after={name:member.name,email:member.email,phone:member.phone||'',invitationNeedsResend,passwordChanged:Boolean(password)};
         await audit(req,'USER_PENDING_DETAILS_UPDATED','User',member.id,before,after,reason,session);
         return {id:member.id,...after,role:member.role,status:member.status};
       });
@@ -180,7 +187,8 @@ module.exports = (config) => ({
   const result=await withTransaction(async session=>{
    const user=await User.findById(req.params.id).select('+invitationAccepted').session(session);if(!user)throw new AppError('User not found.',404);
    if(user.role==='SUPER_ADMIN'||String(user._id)===req.user.id||(req.user.role==='ADMIN'&&user.role==='ADMIN'))throw new AppError('You cannot change this account.',403);
-   if(status==='ACTIVE'&&((user.status==='PENDING'&&user.invitationAccepted!==true)||(user.status==='DISABLED'&&user.invitationAccepted===false)))throw new AppError('This member must complete the invitation before account approval.',409,'INVITATION_ACCEPTANCE_REQUIRED');
+   if(status==='ACTIVE'&&((user.status==='PENDING'&&user.invitationAccepted!==true)||(user.status==='DISABLED'&&user.invitationAccepted===false)))throw new AppError('This member must complete the invitation before account activation.',409,'INVITATION_ACCEPTANCE_REQUIRED');
+   if(status==='ACTIVE'&&user.status==='PENDING')throw new AppError('Pending members activate their account by changing the initial password. Administrators cannot approve pending accounts.',409,'MEMBER_SELF_ACTIVATION_REQUIRED');
    if(user.status==='DISABLED'&&user.invitationAccepted===false&&status!=='DISABLED')throw new AppError('Resend the invitation before changing this account status.',409,'INVITATION_ACCEPTANCE_REQUIRED');
    if(user.status==='PENDING'&&!['ACTIVE','DISABLED'].includes(status))throw new AppError('Pending members can only be approved or disabled.',409,'INVALID_ACCOUNT_STATUS');
    if(user.role==='AGENT'&&status!=='ACTIVE'){

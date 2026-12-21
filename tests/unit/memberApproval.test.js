@@ -119,7 +119,9 @@ test('admin-created members can sign in and change their password while awaiting
     newPassword: changedPassword
   });
   assert.equal(changeResponse.status, 200);
-  assert.equal(user.status, 'PENDING');
+  assert.equal(changeResponse.body.data.accountActivated, true);
+  assert.equal(changeResponse.body.data.status, 'ACTIVE');
+  assert.equal(user.status, 'ACTIVE');
   assert.equal(await bcrypt.compare(changedPassword, user.passwordHash), true);
 
   const shortUnicodeChange = await request(app).post('/change-password').send({
