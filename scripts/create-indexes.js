@@ -12,7 +12,8 @@ const models = [
   require('../src/models/LedgerEntry'),
   require('../src/models/ExchangeRate'),
   require('../src/models/Notification'),
-  require('../src/models/AuditLog')
+  require('../src/models/AuditLog'),
+  require('../src/models/BusinessSettings')
 ];
 
 async function main() {

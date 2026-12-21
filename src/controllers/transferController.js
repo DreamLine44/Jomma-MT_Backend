@@ -16,6 +16,16 @@ const { withTransaction } = require('../services/transactionService');
 const { toMinorUnits, multiplyMinorByRate } = require('../utils/money');
 const { buildReceiptPdf } = require('../utils/receiptPdf');
 const ExchangeRate = require('../models/ExchangeRate');
+const BusinessSettings = require('../models/BusinessSettings');
+
+async function getBusinessBranding(config) {
+  const settings = await BusinessSettings.findById('business-profile').lean();
+  return {
+    businessName: settings?.businessName ?? config.businessName ?? 'JOMMA-MT',
+    businessPhone: settings?.businessPhone ?? config.businessPhone ?? '',
+    businessAddress: settings?.businessAddress ?? config.businessAddress ?? ''
+  };
+}
 
 function getReceiptLanguage(req) {
   return /^es(?:-|,|;|$)/i.test(String(req.get('accept-language') || '')) ? 'es' : 'en';
@@ -257,6 +267,7 @@ module.exports = (config) => ({
       .sort(sort)
       .lean()
       .cursor();
+    const businessBranding = await getBusinessBranding(config);
     const zip = new yazl.ZipFile();
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename=Jomma-MT-receipts.zip');
@@ -265,7 +276,7 @@ module.exports = (config) => ({
 
     try {
       for await (const transfer of cursor) {
-        const pdf = buildReceiptPdf(transfer, config, { language: getReceiptLanguage(req) });
+        const pdf = buildReceiptPdf(transfer, businessBranding, { language: getReceiptLanguage(req) });
         const receiptStream = Readable.from([pdf]);
         const safeReference = String(transfer.reference).replace(/[^A-Za-z0-9._-]/g, '_');
         zip.addReadStream(receiptStream, `${safeReference}.pdf`, { compress: false, size: pdf.length });
@@ -324,7 +335,7 @@ module.exports = (config) => ({
     if (!canIssueReceipt(row)) throw new AppError('A receipt becomes available after the transfer is approved.', 409);
     const allowed = ['SUPER_ADMIN', 'ADMIN'].includes(req.user.role) || String(row.sender || '') === req.user.id || String(row.sourceAgent?._id || '') === req.user.id || String(row.assignedAgent?._id || '') === req.user.id;
     if (!allowed) throw new AppError('You are not allowed to download this receipt.', 403);
-    const pdf = buildReceiptPdf(row, config, { language: getReceiptLanguage(req) });
+    const pdf = buildReceiptPdf(row, await getBusinessBranding(config), { language: getReceiptLanguage(req) });
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Disposition', `attachment; filename=Jomma-MT-${row.reference}.pdf`);
@@ -339,7 +350,7 @@ module.exports = (config) => ({
     if (!canIssueReceipt(row)) throw new AppError('A receipt becomes available after the transfer is approved.', 409);
     const allowed = ['SUPER_ADMIN', 'ADMIN'].includes(req.user.role) || String(row.sender || '') === req.user.id || String(row.sourceAgent?._id || '') === req.user.id || String(row.assignedAgent?._id || '') === req.user.id;
     if (!allowed) throw new AppError('You are not allowed to download this receipt.', 403);
-    const pdf = buildReceiptPdf(row, config, { language: getReceiptLanguage(req) });
+    const pdf = buildReceiptPdf(row, await getBusinessBranding(config), { language: getReceiptLanguage(req) });
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('Content-Disposition', `attachment; filename=Jomma-MT-${row.reference}.pdf`);

@@ -64,7 +64,7 @@ Rate-limit counters are shared through MongoDB, so multiple API replicas use the
 
 ## Roles
 - `SUPER_ADMIN`: unrestricted administration.
-- `ADMIN`: access is restricted by the stored route-group permissions (`USERS_READ/WRITE`, `WALLETS_READ/FUND/ADJUST`, `TRANSFERS_READ/CREATE/APPROVE/ASSIGN/OVERRIDE_PRICING/CANCEL`, `LEDGER_READ`, `AUDIT_READ`, and `RATES_READ/WRITE`). Super Admin grants these permissions. Review the permission matrix whenever a route is added or changed.
+- `ADMIN`: access is restricted by the stored route-group permissions (`USERS_READ/WRITE`, `WALLETS_READ/FUND/ADJUST`, `TRANSFERS_READ/CREATE/APPROVE/ASSIGN/OVERRIDE_PRICING/CANCEL`, `LEDGER_READ`, `AUDIT_READ`, `RATES_READ/WRITE`, and `BUSINESS_SETTINGS_WRITE`). Super Admin grants these permissions. Review the permission matrix whenever a route is added or changed.
 - `AGENT`: sees own assigned/sender-side transfers, own wallet funding and wallet summaries, wallet ledger history and paid-out transfer history; confirms/disputes funding; accepts and pays assigned transfers. Can download approved receipts for transfers where they are a participating agent.
 - `CUSTOMER`: creates transfer requests and sees only their own requests.
 
@@ -88,7 +88,7 @@ Every authenticated user, including a pending member, can edit their own display
 ## Important limitations before live financial use
 This repository is an improved development foundation, not a certified production remittance platform. The following must be completed and independently tested before real payouts:
 1. Complete an independent role/permission review and add integration tests for every Admin route and permission combination.
-2. Configure the final receipt branding (official logo, business address and contact details) and test PDF downloads from the actual agent/customer clients.
+2. Set the receipt branding in the admin **Business Profile** page and test PDF downloads from the actual agent/customer clients. Settings are persisted in MongoDB, audited, and applied to individual receipts and receipt archives. The optional `BUSINESS_NAME`, `BUSINESS_PHONE` and `BUSINESS_ADDRESS` environment variables are only used as initial defaults until the profile is saved.
 3. The funding dispute decision workflow (reopen/cancel), notification and audit trail are implemented. Evidence attachments and a richer dispute case-management workflow are not included.
 4. Transfer creation, wallet-funding creation, wallet adjustments and payouts require a unique `Idempotency-Key` (up to 120 characters) to make retries safe. Other state transitions use conditional state checks and return conflict responses on repeats; add replay semantics only where the client workflow requires them.
 5. Add automated integration tests for funding, assignment, reassignment, cancellation, payout, duplicate payout, insufficient balance, ledger balance and transaction rollback.
@@ -115,7 +115,7 @@ Run `npm run check` for JavaScript syntax and local import checks, then `npm tes
 - `GET /api/v1/transfers/receipts/archive` downloads individual eligible PDF receipts in one ZIP, using the same role scope, status/date/search filters and sort order. It streams receipts one at a time; it returns 404 when no eligible receipts match.
 - `GET /api/v1/transfers/:id/receipt` downloads an individual PDF receipt for an authorized customer, sender-side agent or assigned recipient-side agent. `GET /api/v1/transfers/reference/:reference/receipt` supports the same access by reference. Receipts become available only after approval; cancelled transfers are eligible only if they had already been approved.
 - CSV exports contain transaction record details and exact decimal amounts; the ZIP contains the individual PDFs. Neither an export nor a receipt proves payout or authorizes collection. All data is generated from stored transfer values; clients cannot change transfer calculations through sorting or export options.
-- `BUSINESS_NAME`, `BUSINESS_PHONE`, and `BUSINESS_ADDRESS` in `.env` control receipt branding.
+- `BUSINESS_NAME`, `BUSINESS_PHONE`, and `BUSINESS_ADDRESS` in `.env` provide initial receipt-branding defaults. After an administrator saves the Business Profile in the app, the MongoDB settings take precedence. Update receipt details from **Management → Business Profile** using an administrator granted `BUSINESS_SETTINGS_WRITE`.
 
 ### Idempotency and dispute resolution
 - Send `Idempotency-Key` when creating transfers or wallet funding records to make client retries safe.

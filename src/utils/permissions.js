@@ -20,6 +20,7 @@ function requiredPermission(req) {
   if (path.includes('/payments')) return 'TRANSFERS_READ';
   if (path.includes('/ledger')) return 'LEDGER_READ';
   if (path.includes('/rates')) return method === 'GET' ? 'RATES_READ' : 'RATES_WRITE';
+  if (path.includes('/business-settings')) return 'BUSINESS_SETTINGS_WRITE';
   if (path.includes('/audit-logs')) return 'AUDIT_READ';
   return null;
 }

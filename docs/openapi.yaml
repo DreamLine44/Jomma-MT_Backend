@@ -81,6 +81,13 @@ components:
         recipientName: { type: string, minLength: 1, maxLength: 100, description: Must match the recipient name on the transfer, ignoring case and surrounding spaces. }
         recipientPhone: { type: string, minLength: 5, maxLength: 30, description: Must match the recipient phone on the transfer; spaces, parentheses, periods and hyphens are ignored. }
         payoutNote: { type: string, maxLength: 500 }
+    BusinessProfile:
+      type: object
+      required: [businessName, businessAddress, businessPhone]
+      properties:
+        businessName: { type: string, minLength: 1, maxLength: 120 }
+        businessAddress: { type: string, maxLength: 300 }
+        businessPhone: { type: string, maxLength: 30, pattern: '^[+0-9() .-]*$' }
     ApiError:
       type: object
       properties:
@@ -551,6 +558,23 @@ paths:
       responses:
         '200': { description: Current rate }
         '404': { description: No fresh active rate configured }
+  /business-settings:
+    get:
+      summary: Read business details used to brand downloadable receipts (BUSINESS_SETTINGS_WRITE)
+      responses:
+        '200': { description: Current system-managed business profile }
+        '403': { description: Admin permission required }
+    put:
+      summary: Update business name, address and phone used on receipts; change is audited (BUSINESS_SETTINGS_WRITE)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BusinessProfile' }
+      responses:
+        '200': { description: Business profile updated }
+        '400': { description: Invalid business profile }
+        '403': { description: Admin permission required }
   /rates:
     get:
       summary: List exchange-rate history (RATES_READ)

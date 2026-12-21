@@ -23,5 +23,7 @@ test('maps Admin wallet, user, ledger, payment, rate and audit permissions', () 
   assert.equal(requiredPermission(route('GET', '/api/v1/payments', '/')), 'TRANSFERS_READ');
   assert.equal(requiredPermission(route('GET', '/api/v1/rates', '/')), 'RATES_READ');
   assert.equal(requiredPermission(route('POST', '/api/v1/rates', '/')), 'RATES_WRITE');
+  assert.equal(requiredPermission(route('GET', '/api/v1/business-settings', '/')), 'BUSINESS_SETTINGS_WRITE');
+  assert.equal(requiredPermission(route('PUT', '/api/v1/business-settings', '/')), 'BUSINESS_SETTINGS_WRITE');
   assert.equal(requiredPermission(route('GET', '/api/v1/audit-logs', '/')), 'AUDIT_READ');
 });

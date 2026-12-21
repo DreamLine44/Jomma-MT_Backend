@@ -108,6 +108,7 @@ function createApp(config) {
   app.use('/api/v1/wallets', require('./routes/walletRoutes')(config));
   app.use('/api/v1/transfers', require('./routes/transferRoutes')(config));
   app.use('/api/v1/rates', require('./routes/rateRoutes')(config));
+  app.use('/api/v1/business-settings', require('./routes/businessSettingsRoutes')(config));
   app.use('/api/v1/payments', require('./routes/paymentRoutes')(config));
   app.use('/api/v1/ledger', require('./routes/ledgerRoutes')(config));
   app.use('/api/v1/audit-logs', require('./routes/auditRoutes')(config));
