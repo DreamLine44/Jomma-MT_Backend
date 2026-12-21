@@ -42,6 +42,16 @@ function formatWalletRows(wallets, pending, disputed, agentId) {
 async function summarize(agentId) {
   return withTransaction(async session => {
     const wallets = await Wallet.find({ agent: agentId }).sort({ currency: 1 }).session(session);
+    const existingCurrencies = new Set(wallets.map(wallet => wallet.currency));
+    const missingCurrencies = CURRENCIES.filter(currency => !existingCurrencies.has(currency));
+    if (missingCurrencies.length) {
+      const created = await Wallet.create(
+        missingCurrencies.map(currency => ({ agent: agentId, currency })),
+        { session, ordered: true }
+      );
+      wallets.push(...created);
+      wallets.sort((left, right) => CURRENCIES.indexOf(left.currency) - CURRENCIES.indexOf(right.currency));
+    }
     const pending = await WalletFunding.aggregate([
       { $match: { agent: agentId, status: 'PENDING_CONFIRMATION' } },
       { $group: { _id: { agent: '$agent', currency: '$currency' }, amount: { $sum: '$amountMinor' } } }
@@ -86,11 +96,12 @@ module.exports = (config) => ({
   const prior=await WalletFunding.findOne({createdBy:req.user._id,idempotencyKey:key});
   if(prior){if(prior.idempotencyPayloadHash!==idempotencyPayloadHash)throw new AppError('This Idempotency-Key was already used with different funding details.',409,'IDEMPOTENCY_CONFLICT');return res.status(200).json({success:true,data:prior,replayed:true});}
   const agent=await User.findOne({_id:agentId,role:'AGENT',status:'ACTIVE'});if(!agent)throw new AppError('An active agent account is required.',404);
-  if(!await Wallet.exists({agent:agentId,currency}))throw new AppError('Agent wallet not found.',404);
   try {
    let replayed=false;const funding=await withTransaction(async session=>{
     if(key){const prior=await WalletFunding.findOne({createdBy:req.user._id,idempotencyKey:key}).session(session);if(prior){if(prior.idempotencyPayloadHash!==idempotencyPayloadHash)throw new AppError('This Idempotency-Key was already used with different funding details.',409,'IDEMPOTENCY_CONFLICT');replayed=true;return prior;}}
     const agentLock=await User.updateOne({_id:agentId,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session});if(agentLock.modifiedCount!==1)throw new AppError('The selected agent is no longer active.',409);
+    let wallet=await Wallet.findOne({agent:agentId,currency}).session(session);
+    if(!wallet) wallet=(await Wallet.create([{agent:agentId,currency}],{session,ordered:true}))[0];
     const record=(await WalletFunding.create([{reference:`FND-${crypto.randomBytes(7).toString('hex').toUpperCase()}`,agent:agentId,currency,amountMinor,createdBy:req.user._id,note:String(note||'').slice(0,500),idempotencyKey:key||undefined,idempotencyPayloadHash:key?idempotencyPayloadHash:undefined}],{session}))[0];
     await Notification.create([{user:agentId,title:'Wallet funding awaiting confirmation',message:`Funding ${record.reference} is awaiting your confirmation.`,type:'WALLET_FUNDING'}], { session });
     await audit(req,'WALLET_FUNDING_CREATED','WalletFunding',record.id,null,{reference:record.reference,agentId,currency,amountMinor},null,session);
@@ -100,7 +111,35 @@ module.exports = (config) => ({
   } catch(error){if(error.code===11000&&key){const existing=await WalletFunding.findOne({createdBy:req.user._id,idempotencyKey:key});if(existing){if(existing.idempotencyPayloadHash!==idempotencyPayloadHash)throw new AppError('This Idempotency-Key was already used with different funding details.',409,'IDEMPOTENCY_CONFLICT');return res.status(200).json({success:true,data:existing,replayed:true});}}throw error;}
  }),
   listFundings: asyncHandler(async(req,res)=>{if(!['SUPER_ADMIN','ADMIN','AGENT'].includes(req.user.role))throw new AppError('You are not allowed to view wallet funding records.',403);if(req.user.role==='ADMIN'&&!(Array.isArray(req.user.permissions)&&req.user.permissions.includes('WALLETS_READ')))throw new AppError('Your account does not have wallet-reading permission.',403);const filter=req.user.role==='AGENT'?{agent:req.user._id}:{};if(req.query.status!==undefined){if(typeof req.query.status!=='string'||!FUNDING_STATUSES.includes(req.query.status))throw new AppError('Invalid funding status filter.');filter.status=req.query.status;}const paging=pagination(req.query,25,100);const [rows,total]=await Promise.all([WalletFunding.find(filter).populate('agent','name email').populate('createdBy','name').sort({createdAt:-1,_id:-1}).skip(paging.skip).limit(paging.limit),WalletFunding.countDocuments(filter)]);res.json({success:true,data:rows,pagination:{page:paging.page,limit:paging.limit,total}});}),
-  confirmFunding: asyncHandler(async(req,res)=>{const record=await withTransaction(async s=>{const agentLock=await User.updateOne({_id:req.user._id,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session:s});if(agentLock.modifiedCount!==1)throw new AppError('Agent account is no longer active.',409);const f=await WalletFunding.findOneAndUpdate({_id:req.params.id,agent:req.user._id,status:'PENDING_CONFIRMATION'},{$set:{status:'CONFIRMED',confirmedAt:new Date(),confirmedBy:req.user._id}},{new:true,session:s});if(!f)throw new AppError('Funding is not awaiting your confirmation.',409);const w=await Wallet.findOneAndUpdate({agent:req.user._id,currency:f.currency,$expr:{$lte:[{$add:['$availableMinor','$reservedMinor']},Number.MAX_SAFE_INTEGER-f.amountMinor]}},{$inc:{availableMinor:f.amountMinor,version:1}},{new:true,session:s});if(!w)throw new AppError('Wallet not found or the total available/reserved balance would exceed the supported safe-integer limit.',409);const tx=`FUND-${f.reference}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'FUNDING_CLEARING',currency:f.currency,debitMinor:f.amountMinor,entryType:'WALLET_FUNDING',reference:f.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:req.user._id,currency:f.currency,creditMinor:f.amountMinor,entryType:'WALLET_FUNDING',reference:f.reference,createdBy:req.user._id}], session: s });await audit(req,'WALLET_FUNDING_CONFIRMED','WalletFunding',f.id,{status:'PENDING_CONFIRMATION'},{status:'CONFIRMED',amountMinor:f.amountMinor},null,s);if(String(f.createdBy)!==String(req.user._id))await Notification.create([{user:f.createdBy,title:'Agent confirmed wallet funding',message:`Funding ${f.reference} was confirmed by the agent.`,type:'WALLET_FUNDING'}], { session: s });return f;});res.json({success:true,data:record});}),
+  confirmFunding: asyncHandler(async(req,res)=>{
+    const record=await withTransaction(async s=>{
+      const agentLock=await User.updateOne({_id:req.user._id,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session:s});
+      if(agentLock.modifiedCount!==1)throw new AppError('Agent account is no longer active.',409);
+      const f=await WalletFunding.findOne({_id:req.params.id,agent:req.user._id,status:'PENDING_CONFIRMATION'}).session(s);
+      if(!f)throw new AppError('Funding is not awaiting your confirmation.',409);
+      let w=await Wallet.findOne({agent:req.user._id,currency:f.currency}).session(s);
+      if(!w) w=(await Wallet.create([{agent:req.user._id,currency:f.currency}],{session:s,ordered:true}))[0];
+      if(!Number.isSafeInteger(w.availableMinor+w.reservedMinor)||w.availableMinor+w.reservedMinor>Number.MAX_SAFE_INTEGER-f.amountMinor){
+        throw new AppError('The resulting wallet balance would exceed the supported safe-integer limit.',409);
+      }
+      w.availableMinor+=f.amountMinor;
+      w.version=(w.version||0)+1;
+      await w.save({session:s});
+      f.status='CONFIRMED';
+      f.confirmedAt=new Date();
+      f.confirmedBy=req.user._id;
+      await f.save({session:s});
+      const tx=`FUND-${f.reference}`;
+      await postLedgerTransaction({lines:[
+        {transactionId:tx,account:'FUNDING_CLEARING',currency:f.currency,debitMinor:f.amountMinor,entryType:'WALLET_FUNDING',reference:f.reference,createdBy:req.user._id},
+        {transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:req.user._id,currency:f.currency,creditMinor:f.amountMinor,entryType:'WALLET_FUNDING',reference:f.reference,createdBy:req.user._id}
+      ],session:s});
+      await audit(req,'WALLET_FUNDING_CONFIRMED','WalletFunding',f.id,{status:'PENDING_CONFIRMATION'},{status:'CONFIRMED',amountMinor:f.amountMinor},null,s);
+      if(String(f.createdBy)!==String(req.user._id))await Notification.create([{user:f.createdBy,title:'Agent confirmed wallet funding',message:`Funding ${f.reference} was confirmed by the agent.`,type:'WALLET_FUNDING'}],{session:s});
+      return f;
+    });
+    res.json({success:true,data:record});
+  }),
   disputeFunding: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('Provide a dispute reason between 5 and 500 characters.');const f=await withTransaction(async session=>{const agentLock=await User.updateOne({_id:req.user._id,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session});if(agentLock.modifiedCount!==1)throw new AppError('Agent account is no longer active.',409);const record=await WalletFunding.findOneAndUpdate({_id:req.params.id,agent:req.user._id,status:'PENDING_CONFIRMATION'},{$set:{status:'DISPUTED',disputeReason:reason}},{new:true,session});if(!record)throw new AppError('Funding is not awaiting confirmation.',409);await audit(req,'WALLET_FUNDING_DISPUTED','WalletFunding',record.id,{status:'PENDING_CONFIRMATION'},{status:'DISPUTED'},reason,session);if(String(record.createdBy)!==String(req.user._id))await Notification.create([{user:record.createdBy,title:'Agent disputed wallet funding',message:`Funding ${record.reference} was disputed. Reason: ${reason}`,type:'WALLET_FUNDING'}], { session });return record;});res.json({success:true,data:f});}),
   reopenFunding: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required.');const f=await withTransaction(async session=>{const record=await WalletFunding.findOneAndUpdate({_id:req.params.id,status:'DISPUTED'},{$set:{status:'PENDING_CONFIRMATION'},$unset:{disputeReason:1}},{new:true,session});if(!record)throw new AppError('Only disputed funding can be reopened.',409);await Notification.create([{user:record.agent,title:'Wallet funding requires confirmation again',message:`Funding ${record.reference} has been reopened for your review.`,type:'WALLET_FUNDING'}], { session });await audit(req,'WALLET_FUNDING_REOPENED','WalletFunding',record.id,{status:'DISPUTED'},{status:'PENDING_CONFIRMATION'},reason,session);return record;});res.json({success:true,data:f});}),
   resolveFundingDispute: asyncHandler(async(req,res)=>{const decision=String(req.body.decision||'').toUpperCase(),reason=String(req.body.reason||'').trim();if(!['REOPEN','CANCEL'].includes(decision)||reason.length<5||reason.length>500)throw new AppError('Choose REOPEN or CANCEL and provide a reason of 5–500 characters.');const f=await withTransaction(async s=>{const record=await WalletFunding.findOne({_id:req.params.id,status:'DISPUTED'}).session(s);if(!record)throw new AppError('Only disputed funding can be resolved.',409);const before={status:record.status,disputeReason:record.disputeReason};if(decision==='REOPEN'){record.status='PENDING_CONFIRMATION';record.disputeReason=undefined;}else{record.status='CANCELLED';record.cancelReason=reason;}await record.save({session:s});if(decision==='REOPEN')await Notification.create([{user:record.agent,title:'Funding dispute reviewed',message:`Funding ${record.reference} is ready for your confirmation again.`,type:'WALLET_FUNDING'}], { session: s });else await Notification.create([{user:record.agent,title:'Wallet funding cancelled',message:`Funding ${record.reference} was cancelled after dispute review.`,type:'WALLET_FUNDING'}], { session: s });await audit(req,'WALLET_FUNDING_DISPUTE_RESOLVED','WalletFunding',record.id,before,{status:record.status,decision},reason,s);return record;});res.json({success:true,data:f});}),

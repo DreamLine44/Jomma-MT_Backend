@@ -47,6 +47,9 @@ module.exports = (config) => ({
       throw new AppError('A valid email and password (maximum 72 UTF-8 bytes) are required.');
     }
     const candidate = await User.findOne({ email }).select('+passwordHash +invitationAccepted');
+    if (candidate?.status === 'PENDING' && candidate.invitationAccepted !== true) {
+      throw new AppError('This invitation must be accepted before sign-in.', 401, 'INVITATION_REQUIRED');
+    }
     if (!candidate || !(await candidate.verifyPassword(password))) {
       throw new AppError('Email or password is incorrect.', 401, 'INVALID_CREDENTIALS');
     }
