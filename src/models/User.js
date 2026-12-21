@@ -6,6 +6,7 @@ const schema = new mongoose.Schema({
   email: { type: String, required: true, unique: true, lowercase: true, trim: true, maxlength: 254, match: /^[^\s@]+@[^\s@]+\.[^\s@]+$/ },
   phone: { type: String, trim: true, maxlength: 30, match: /^[+0-9() .-]*$/ },
   passwordHash: { type: String, required: true, select: false },
+  bootstrapCredentialHash: { type: String, select: false },
   role: { type: String, enum: ROLES, required: true },
   permissions: [{ type: String, enum: ADMIN_PERMISSIONS }],
   status: { type: String, enum: USER_STATUSES, default: 'ACTIVE' },

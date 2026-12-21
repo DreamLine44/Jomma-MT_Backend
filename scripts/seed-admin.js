@@ -6,7 +6,7 @@ const { loadEnv } = require('../src/config/env');
 (async () => {
   const config = loadEnv();
   const [argumentName, argumentEmail, argumentPassword] = process.argv.slice(2);
-  const name = argumentName || process.env.ADMI_NAME || 'System Administrator';
+  const name = argumentName || 'System Administrator';
   const email = (argumentEmail || process.env.ADMI_EMAIL || process.env.ADMIN_EMAIL || '').trim();
   const password = argumentPassword || process.env.ADMI_PASSWORD || process.env.ADMIN_PASSWORD || '';
   if (!name || !email || !password || password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) throw new Error('Usage: npm run seed:admin -- "Uncle Name" admin@example.com "StrongPassword12!" (minimum 12 characters, maximum 72 UTF-8 bytes)');

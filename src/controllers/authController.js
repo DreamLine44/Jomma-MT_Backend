@@ -231,6 +231,34 @@ module.exports = (config) => ({
 
     res.json({ success: true, message: 'Password changed. All existing sessions were revoked.' });
   }),
+  updateProfile: asyncHandler(async (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) ||
+      Object.keys(req.body).some(key => key !== 'name')) {
+      throw new AppError('Only your display name can be changed here.');
+    }
+    const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+    if (!name || name.length > 100) throw new AppError('Provide a name of 1–100 characters.');
+
+    const profile = await withTransaction(async session => {
+      const user = await User.findById(req.user._id).session(session);
+      if (!user || !['ACTIVE', 'PENDING'].includes(user.status)) {
+        throw new AppError('Account is unavailable.', 404);
+      }
+      const before = { name: user.name };
+      user.name = name;
+      await user.save({ session });
+      await audit(req, 'USER_PROFILE_UPDATED', 'User', user.id, before, { name: user.name }, null, session);
+      return {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        permissions: user.permissions,
+        status: user.status
+      };
+    });
+    res.json({ success: true, data: profile });
+  }),
   getCurrentUser: (req, res) => res.json({
     success: true,
     data: { id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role, permissions: req.user.permissions, status: req.user.status }

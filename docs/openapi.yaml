@@ -144,6 +144,21 @@ paths:
       responses:
         '200': { description: Password changed and sessions revoked }
         '401': { description: Current password or authentication invalid }
+  /auth/profile:
+    patch:
+      summary: Update the authenticated user's display name; profile changes are audited
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        '200': { description: Profile name updated }
+        '400': { description: Invalid display name or unsupported fields }
   /auth/password-reset/request:
     post:
       security: []

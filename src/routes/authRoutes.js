@@ -16,6 +16,7 @@ module.exports = (config) => {
   router.post('/password-reset/confirm', controller.confirmPasswordReset);
   router.post('/logout', authenticate(config), controller.logout);
   router.post('/change-password', authenticate(config), controller.changePassword);
+  router.patch('/profile', authenticate(config), controller.updateProfile);
   router.get('/me', authenticate(config), controller.getCurrentUser);
 
   return router;
