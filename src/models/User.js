@@ -15,6 +15,9 @@ const schema = new mongoose.Schema({
   refreshTokenExpiresAt: { type: Date, select: false },
   passwordResetHash: { type: String, select: false },
   passwordResetExpiresAt: { type: Date, select: false },
+  invitationTokenHash: { type: String, select: false },
+  invitationExpiresAt: { type: Date, select: false },
+  invitationAccepted: { type: Boolean, default: true, select: false },
   lastLoginAt: Date
 }, { timestamps: true, strict: 'throw' });
 schema.methods.verifyPassword = function (password) { return bcrypt.compare(password, this.passwordHash); };
@@ -26,5 +29,9 @@ schema.index({ role: 1, name: 1, _id: 1 });
 schema.index(
   { passwordResetHash: 1, passwordResetExpiresAt: 1 },
   { unique: true, partialFilterExpression: { passwordResetHash: { $type: 'string' } } }
+);
+schema.index(
+  { invitationTokenHash: 1 },
+  { unique: true, partialFilterExpression: { invitationTokenHash: { $type: 'string' } } }
 );
 module.exports = mongoose.model('User', schema);

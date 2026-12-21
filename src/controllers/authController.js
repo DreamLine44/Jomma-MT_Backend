@@ -226,5 +226,57 @@ module.exports = (config) => ({
   getCurrentUser: (req, res) => res.json({
     success: true,
     data: { id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role, permissions: req.user.permissions }
+  }),
+  acceptInvitation: asyncHandler(async (req, res) => {
+    const { token, newPassword } = req.body;
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token) ||
+      typeof newPassword !== 'string' || newPassword.length < 12 ||
+      Buffer.byteLength(newPassword, 'utf8') > 72) {
+      throw new AppError('A valid invitation token and password of 12–72 UTF-8 bytes are required.');
+    }
+
+    const invitationTokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const passwordHash = await bcrypt.hash(newPassword, config.bcryptRounds);
+    const acceptedUser = await withTransaction(async session => {
+      const user = await User.findOneAndUpdate(
+        {
+          status: 'PENDING',
+          invitationAccepted: false,
+          invitationTokenHash,
+          invitationExpiresAt: { $gt: new Date() }
+        },
+        {
+          $set: { status: 'ACTIVE', passwordHash, invitationAccepted: true },
+          $unset: {
+            invitationTokenHash: 1,
+            invitationExpiresAt: 1,
+            refreshTokenHash: 1,
+            refreshTokenExpiresAt: 1
+          },
+          $inc: { refreshTokenVersion: 1 }
+        },
+        { new: true, session, runValidators: true }
+      );
+      if (!user) {
+        throw new AppError('This invitation is invalid, expired or already used.', 400, 'INVALID_INVITATION');
+      }
+      await audit({ authUser: user, ip: req.ip }, 'USER_INVITATION_ACCEPTED', 'User', user.id, {
+        status: 'PENDING'
+      }, {
+        status: 'ACTIVE',
+        invitationAccepted: true
+      }, null, session);
+      return user;
+    });
+
+    res.json({
+      success: true,
+      message: 'Invitation accepted. You can now sign in.',
+      data: {
+        name: acceptedUser.name,
+        email: acceptedUser.email,
+        role: acceptedUser.role
+      }
+    });
   })
 });

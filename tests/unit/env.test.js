@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { loadEnv, validateProductionConfig } = require('../../src/config/env');
+const { loadEnv } = require('../../src/config/env');
 
 function withEnv(values, callback) {
   const keys = ['MONGODB_URI', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET', 'JWT_ACCESS_EXPIRES_IN', 'NODE_ENV', 'PORT', 'ACCESS_TOKEN_MINUTES', 'REFRESH_TOKEN_DAYS', 'BCRYPT_ROUNDS', 'LOGIN_RATE_LIMIT', 'CORS_ORIGINS', 'PASSWORD_RESET_WEBHOOK_URL', 'RESEND_API_KEY', 'PASSWORD_RESET_FROM_EMAIL'];
@@ -74,7 +74,7 @@ test('warns when the unsupported JWT access expiry variable is configured', () =
   assert.match(warnings.join('\n'), /ACCESS_TOKEN_MINUTES/);
 });
 
-test('allows production startup without a password-reset provider but warns that the endpoint will be unavailable', () => {
+test('allows production startup without a password-reset provider without logging a warning', () => {
   const originalWarn = console.warn;
   const warnings = [];
   console.warn = (...args) => warnings.push(args.join(' '));
@@ -86,22 +86,12 @@ test('allows production startup without a password-reset provider but warns that
       NODE_ENV: 'production',
       CORS_ORIGINS: 'https://app.example.com'
     }, () => {
-      assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
+      assert.doesNotThrow(loadEnv);
     });
   } finally {
     console.warn = originalWarn;
   }
-  assert.match(warnings.join('\n'), /password-reset requests will return 503/i);
-
-  withEnv({
-    MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
-    JWT_ACCESS_SECRET: 'a'.repeat(40),
-    JWT_REFRESH_SECRET: 'b'.repeat(40),
-    NODE_ENV: 'production',
-    CORS_ORIGINS: 'https://app.example.com'
-  }, () => {
-    assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
-  });
+  assert.deepEqual(warnings, []);
 
   withEnv({
     MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
@@ -112,7 +102,7 @@ test('allows production startup without a password-reset provider but warns that
     RESEND_API_KEY: 're_test_key',
     PASSWORD_RESET_FROM_EMAIL: 'security@example.com'
   }, () => {
-    assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
+    assert.doesNotThrow(loadEnv);
   });
 
   withEnv({
@@ -128,7 +118,7 @@ test('allows production startup without a password-reset provider but warns that
   });
 });
 
-test('allows production startup with incomplete Resend settings and warns that password reset is unavailable', () => {
+test('allows production startup with incomplete Resend settings without logging a warning', () => {
   const originalWarn = console.warn;
   const warnings = [];
   console.warn = (...args) => warnings.push(args.join(' '));
@@ -145,14 +135,13 @@ test('allows production startup with incomplete Resend settings and warns that p
         CORS_ORIGINS: 'https://app.example.com',
         ...resendSettings
       }, () => {
-        assert.doesNotThrow(() => validateProductionConfig(loadEnv()));
+        assert.doesNotThrow(loadEnv);
       });
     }
   } finally {
     console.warn = originalWarn;
   }
-  assert.match(warnings.join('\n'), /needs both RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL/i);
-  assert.match(warnings.join('\n'), /password-reset requests will return 503/i);
+  assert.deepEqual(warnings, []);
 });
 
 test('requires exact HTTPS frontend origins in production', () => {

@@ -11,7 +11,7 @@ Jomma-MT is a backend-first remittance transfer and agent wallet accounting syst
 
 ## Setup
 1. Install Node.js 22.12+ (or 24+) and MongoDB configured as a replica set (or supported sharded cluster). The application refuses to start against a standalone MongoDB server because its financial workflows require multi-document transactions.
-2. Copy `.env.example` to `.env` (or provide variables from the deployment environment) and set a unique random access and refresh secret (32+ characters each), MongoDB URI, and allowed frontend origins. Password-reset delivery is optional: configure both `RESEND_API_KEY` and `PASSWORD_RESET_FROM_EMAIL`, or a custom HTTPS `PASSWORD_RESET_WEBHOOK_URL`, to enable it. With no provider or only one Resend setting, the production API starts with a warning, but password-reset requests return `503 PASSWORD_RESET_UNAVAILABLE`. For Resend, the sender address must belong to a domain verified with Resend. Shell variables take precedence. The startup loader also supports `.env.local`, `.env.<NODE_ENV>` and `.env.<NODE_ENV>.local`; never commit environment files.
+2. Copy `.env.example` to `.env` (or provide variables from the deployment environment) and set a unique random access and refresh secret (32+ characters each), MongoDB URI, and allowed frontend origins. Password-reset delivery is optional: configure both `RESEND_API_KEY` and `PASSWORD_RESET_FROM_EMAIL`, or a custom HTTPS `PASSWORD_RESET_WEBHOOK_URL`, to enable it. With no provider or only one Resend setting, the production API starts normally, but password-reset requests return `503 PASSWORD_RESET_UNAVAILABLE`. For Resend, the sender address must belong to a domain verified with Resend. Shell variables take precedence. The startup loader also supports `.env.local`, `.env.<NODE_ENV>` and `.env.<NODE_ENV>.local`; never commit environment files.
 3. Install: `npm ci` for repeatable deployment installs. The committed lockfile is the source of truth.
 4. Create and verify required database indexes: `npm run db:indexes` (automatic index creation is disabled in every environment; the API refuses to start if a required unique index is missing or outdated).
 5. Create the first Super Admin: `npm run seed:admin -- "Uncle Name" admin@example.com "A-Strong-Password-Here"`. For environment bootstrap, set `ADMI_NAME`, `ADMI_EMAIL`, and `ADMI_PASSWORD`; a configured `ADMI_NAME` is synchronized to the existing Super Admin on the next startup.
@@ -68,6 +68,8 @@ Keep the backend at one replica until rate limiting uses a shared store; current
 Base path: `/api/v1`
 - `POST /auth/register` (development only; disabled in production), `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `GET /auth/me`
 - `POST /users`, `GET /users`, `PATCH /users/:id/status`, `PATCH /users/:id/permissions`
+- `POST /users/:id/invitation` (reissue an invitation for a pending or cancelled, unaccepted account)
+- `POST /auth/invitations/accept` (public one-time invitation acceptance)
 - `GET /wallets/mine`, `GET /wallets/summary`, `GET /wallets/agents/:agentId`, `GET /wallets/agents/:agentId/adjustments`, `POST /wallets/agents/:agentId/adjustments`
 - `POST /wallets/fundings`, `GET /wallets/fundings`, `POST /wallets/fundings/:id/confirm`, `/dispute`, `/cancel`
 - `POST /transfers` (admins, customers and sender-side agents), `GET /transfers`, `GET /transfers/summary`, `GET /transfers/my/receipts` (supports paginated `q` search), `GET /transfers/:id`, `GET /transfers/:id/receipt` (download PDF), `POST /transfers/:id/approve`, `/reject`, `/assign`, `/accept`, `/hold`, `/release-hold`, `/cancel`
@@ -94,6 +96,13 @@ Run `npm run check` for JavaScript syntax and local import checks, then `npm tes
 
 
 ## Additional completed workflows
+
+### Team invitations
+- Admins create users as `PENDING`; the API stores a random unusable initial password and returns a one-time token only to the authorized creator. Agent wallets are created in the same MongoDB transaction as the account.
+- Share the returned token through a trusted channel using the frontend invitation link. The token is stored as a hash, expires after seven days, and is invalidated on acceptance or cancellation.
+- Invitees choose their own password through `POST /api/v1/auth/invitations/accept`; successful acceptance activates the account and allows normal sign-in. Pending users cannot sign in or be manually activated.
+- The authorized user can reissue a link for a pending or cancelled-but-unaccepted account. Reissuing rotates the token and expiry, invalidating any earlier link.
+- Run `npm run db:indexes` before deploying this change. Startup verifies the partial unique invitation-token index; index initialization must complete before the updated API is started.
 
 ### Exchange rates
 - `GET /api/v1/rates/current?from=EUR&to=GMD` returns the latest active configured rate.

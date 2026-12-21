@@ -11,6 +11,7 @@ module.exports = (config) => {
   }
   router.post('/login', controller.login);
   router.post('/refresh', controller.refreshSession);
+  router.post('/invitations/accept', controller.acceptInvitation);
   router.post('/password-reset/request', controller.requestPasswordReset);
   router.post('/password-reset/confirm', controller.confirmPasswordReset);
   router.post('/logout', authenticate(config), controller.logout);

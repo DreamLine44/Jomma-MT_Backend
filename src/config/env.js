@@ -60,15 +60,4 @@ function loadEnv() {
   return { port, mongoUri: process.env.MONGODB_URI, accessSecret: process.env.JWT_ACCESS_SECRET, refreshSecret: process.env.JWT_REFRESH_SECRET, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, passwordResetWebhookUrl: passwordResetWebhookUrl || null, resendApiKey: resendApiKey || null, passwordResetFromEmail: passwordResetFromEmail || null, corsOrigins, businessName: process.env.BUSINESS_NAME || 'Jomma-MT', businessPhone: process.env.BUSINESS_PHONE || '', businessAddress: process.env.BUSINESS_ADDRESS || '', nodeEnv };
 }
 
-function validateProductionConfig(config) {
-  const hasResendDelivery = Boolean(config.resendApiKey && config.passwordResetFromEmail);
-  if (config.nodeEnv === 'production' && !config.passwordResetWebhookUrl && !hasResendDelivery) {
-    const hasPartialResendConfig = Boolean(config.resendApiKey) !== Boolean(config.passwordResetFromEmail);
-    const message = hasPartialResendConfig
-      ? 'Resend password-reset delivery needs both RESEND_API_KEY and PASSWORD_RESET_FROM_EMAIL;'
-      : 'Password reset delivery is not configured;';
-    console.warn(`${message} production password-reset requests will return 503.`);
-  }
-}
-
-module.exports = { loadEnv, validateProductionConfig };
+module.exports = { loadEnv };

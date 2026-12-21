@@ -12,6 +12,7 @@ const REQUIRED_UNIQUE_INDEXES = [
   [User, { email: 1 }],
   [User, { role: 1 }],
   [User, { passwordResetHash: 1, passwordResetExpiresAt: 1 }],
+  [User, { invitationTokenHash: 1 }],
   [Wallet, { agent: 1, currency: 1 }],
   [WalletFunding, { reference: 1 }],
   [WalletFunding, { createdBy: 1, idempotencyKey: 1 }],
@@ -58,6 +59,10 @@ async function verifyCriticalIndexes() {
 
     if (keyPattern.passwordResetHash && found.partialFilterExpression?.passwordResetHash?.$type !== 'string') {
       throw new Error('The password reset token index is outdated. Run "npm run db:indexes" to rebuild it safely.');
+    }
+
+    if (keyPattern.invitationTokenHash && found.partialFilterExpression?.invitationTokenHash?.$type !== 'string') {
+      throw new Error('The invitation token index is outdated. Run "npm run db:indexes" to rebuild it safely.');
     }
   }
 }

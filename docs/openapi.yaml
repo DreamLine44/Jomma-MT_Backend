@@ -22,14 +22,19 @@ components:
         password: { type: string, minLength: 12, description: Maximum 72 UTF-8 bytes }
     TeamUserCreate:
       type: object
-      required: [name, email, password, role]
+      required: [name, email, role]
       properties:
         name: { type: string, minLength: 1, maxLength: 100 }
         email: { type: string, format: email, maxLength: 254 }
         phone: { type: string, maxLength: 30 }
-        password: { type: string, minLength: 7, pattern: '.*\p{L}.*', description: Temporary password must contain at least one Unicode letter and be no more than 72 UTF-8 bytes }
         role: { type: string, enum: [ADMIN, AGENT, CUSTOMER] }
         permissions: { type: array, items: { type: string } }
+    InvitationAcceptance:
+      type: object
+      required: [token, newPassword]
+      properties:
+        token: { type: string, minLength: 43, maxLength: 43, description: One-time invitation token from the secure link }
+        newPassword: { type: string, minLength: 12, description: Member-chosen password; maximum 72 UTF-8 bytes }
     LoginRequest:
       type: object
       required: [email, password]
@@ -104,6 +109,19 @@ paths:
       responses:
         '200': { description: Authenticated }
         '401': { description: Invalid credentials }
+  /auth/invitations/accept:
+    post:
+      security: []
+      summary: Accept a one-time team invitation and activate the pending account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InvitationAcceptance' }
+      responses:
+        '200': { description: Invitation accepted; member can now sign in }
+        '400': { description: Invitation token is invalid, expired or already used }
+        '429': { description: Invitation acceptance rate limit exceeded }
   /auth/refresh:
     post:
       security: []
@@ -135,14 +153,14 @@ paths:
         '429': { description: Password-reset confirmation rate limit exceeded }
   /users:
     post:
-      summary: Create an agent or customer (admins); Super Admin may create admins
+      summary: Create a pending team account (admins); Super Admin may create admins
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/TeamUserCreate' }
       responses:
-        '201': { description: User created }
+        '201': { description: Pending user created; response contains a one-time invitation token and expiry }
     get:
       summary: List users (admins)
       responses:
@@ -469,7 +487,7 @@ paths:
         '409': { description: Funding is no longer cancellable }
   /users/{id}/status:
     patch:
-      summary: Suspend, disable or reactivate an account with a reason
+      summary: Suspend, disable or reactivate an accepted account; pending invitations may only be cancelled
       parameters:
         - in: path
           name: id

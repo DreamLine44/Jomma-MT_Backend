@@ -2,7 +2,7 @@
 
 const CURRENCIES = Object.freeze(['EUR', 'GBP', 'GMD']);
 const ROLES = Object.freeze(['SUPER_ADMIN', 'ADMIN', 'AGENT', 'CUSTOMER']);
-const USER_STATUSES = Object.freeze(['ACTIVE', 'SUSPENDED', 'DISABLED']);
+const USER_STATUSES = Object.freeze(['PENDING', 'ACTIVE', 'SUSPENDED', 'DISABLED']);
 const TRANSFER_STATUSES = Object.freeze([
   'PENDING_APPROVAL', 'APPROVED', 'ASSIGNED', 'PROCESSING', 'PAID',
   'REJECTED', 'CANCELLED', 'ON_HOLD'

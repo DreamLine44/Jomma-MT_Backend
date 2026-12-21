@@ -1,5 +1,5 @@
 const mongoose = require('mongoose');
-const { loadEnv, validateProductionConfig } = require('./config/env');
+const { loadEnv } = require('./config/env');
 const { loadEnvironmentFiles } = require('./config/loadEnvironment');
 const { connectDatabase } = require('./config/database');
 const { createApp } = require('./app');
@@ -8,7 +8,6 @@ const { ensureEnvironmentSuperAdmin } = require('./services/bootstrapAdmin');
 loadEnvironmentFiles();
 async function start() {
   const config = loadEnv();
-  validateProductionConfig(config);
   await connectDatabase(config.mongoUri);
   await ensureEnvironmentSuperAdmin(config);
   const server = createApp(config).listen(config.port, () => console.log(`API listening on port ${config.port}`));

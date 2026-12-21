@@ -9,6 +9,7 @@ module.exports = (config) => {
 
   router.use(authenticate(config));
   router.post('/', allowRoles('SUPER_ADMIN', 'ADMIN'), controller.createUser);
+  router.post('/:id/invitation', validateObjectId('id'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.resendInvitation);
   router.get('/', allowRoles('SUPER_ADMIN', 'ADMIN'), controller.listUsers);
   router.patch('/:id/status', validateObjectId('id'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.updateUserStatus);
   router.patch('/:id/permissions', validateObjectId('id'), allowRoles('SUPER_ADMIN'), controller.updateAdminPermissions);
