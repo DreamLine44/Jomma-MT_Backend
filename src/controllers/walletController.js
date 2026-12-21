@@ -81,11 +81,12 @@ module.exports = (config) => ({
   }),
   createFunding: asyncHandler(async(req,res)=>{
   const {agentId,currency,amount,note}=req.body;if(!isValidObjectId(agentId))throw new AppError('A valid agentId is required.');const amountMinor=toMinorUnits(amount,currency);
-  const key=String(req.get('Idempotency-Key')||'').trim();if(key.length>120)throw new AppError('Idempotency-Key must not exceed 120 characters.');
+  const key=String(req.get('Idempotency-Key')||'').trim();if(!key||key.length>120)throw new AppError('A unique Idempotency-Key (maximum 120 characters) is required.');
+  const idempotencyPayloadHash=crypto.createHash('sha256').update(JSON.stringify({agentId:String(agentId),currency,amountMinor,note:String(note||'').slice(0,500)})).digest('hex');
+  const prior=await WalletFunding.findOne({createdBy:req.user._id,idempotencyKey:key});
+  if(prior){if(prior.idempotencyPayloadHash!==idempotencyPayloadHash)throw new AppError('This Idempotency-Key was already used with different funding details.',409,'IDEMPOTENCY_CONFLICT');return res.status(200).json({success:true,data:prior,replayed:true});}
   const agent=await User.findOne({_id:agentId,role:'AGENT',status:'ACTIVE'});if(!agent)throw new AppError('An active agent account is required.',404);
   if(!await Wallet.exists({agent:agentId,currency}))throw new AppError('Agent wallet not found.',404);
-  if(key){const prior=await WalletFunding.findOne({createdBy:req.user._id,idempotencyKey:key});if(prior){const expected=crypto.createHash('sha256').update(JSON.stringify({agentId:String(agentId),currency,amountMinor,note:String(note||'').slice(0,500)})).digest('hex');if(prior.idempotencyPayloadHash!==expected)throw new AppError('This Idempotency-Key was already used with different funding details.',409,'IDEMPOTENCY_CONFLICT');return res.status(200).json({success:true,data:prior,replayed:true});}}
-  const idempotencyPayloadHash=crypto.createHash('sha256').update(JSON.stringify({agentId:String(agentId),currency,amountMinor,note:String(note||'').slice(0,500)})).digest('hex');
   try {
    let replayed=false;const funding=await withTransaction(async session=>{
     if(key){const prior=await WalletFunding.findOne({createdBy:req.user._id,idempotencyKey:key}).session(session);if(prior){if(prior.idempotencyPayloadHash!==idempotencyPayloadHash)throw new AppError('This Idempotency-Key was already used with different funding details.',409,'IDEMPOTENCY_CONFLICT');replayed=true;return prior;}}
@@ -130,7 +131,7 @@ module.exports = (config) => ({
     if (reason.length < 5 || reason.length > 500) throw new AppError('A reason of 5–500 characters is required.');
     const amountMinor = toMinorUnits(amount, currency);
     const idempotencyKey = String(req.get('Idempotency-Key') || '').trim();
-    if (idempotencyKey.length > 120) throw new AppError('Idempotency-Key must not exceed 120 characters.');
+    if (!idempotencyKey || idempotencyKey.length > 120) throw new AppError('A unique Idempotency-Key (maximum 120 characters) is required.');
     const payloadHash = crypto.createHash('sha256').update(JSON.stringify({ agentId, currency, amountMinor, direction: normalizedDirection, reason })).digest('hex');
 
     if (idempotencyKey) {

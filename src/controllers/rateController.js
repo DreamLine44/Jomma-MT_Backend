@@ -11,8 +11,14 @@ module.exports = (config) => ({
     const { from, to } = req.query;
     if (!CURRENCIES.includes(from) || !CURRENCIES.includes(to)) throw new AppError('Supported currencies are EUR, GBP and GMD.');
     if (from === to) return res.json({ success: true, data: { baseCurrency: from, quoteCurrency: to, rate: 1 } });
-    const row = await ExchangeRate.findOne({ baseCurrency: from, quoteCurrency: to, status: 'ACTIVE', effectiveAt: { $lte: new Date() } }).sort({ effectiveAt: -1, createdAt: -1 });
-    if (!row) throw new AppError('No active exchange rate is configured for this currency pair.', 404);
+    const maxRateAgeHours = config.rateMaxAgeHours || 24;
+    const row = await ExchangeRate.findOne({
+      baseCurrency: from,
+      quoteCurrency: to,
+      status: 'ACTIVE',
+      effectiveAt: { $lte: new Date(), $gte: new Date(Date.now() - maxRateAgeHours * 60 * 60 * 1000) }
+    }).sort({ effectiveAt: -1, createdAt: -1 });
+    if (!row) throw new AppError('No current exchange rate is configured for this currency pair.', 404, 'RATE_UNAVAILABLE');
     res.json({ success: true, data: row });
   }),
   listRates: asyncHandler(async (req, res) => {
@@ -27,7 +33,14 @@ module.exports = (config) => ({
     }
     const paging = pagination(req.query, 50, 100);
     const [rows, total] = await Promise.all([ExchangeRate.find(filter).sort({ effectiveAt: -1, createdAt: -1, _id: -1 }).skip(paging.skip).limit(paging.limit), ExchangeRate.countDocuments(filter)]);
-    res.json({ success: true, data: rows, pagination: { page: paging.page, limit: paging.limit, total } });
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - (config.rateMaxAgeHours || 24) * 60 * 60 * 1000);
+    const data = rows.map(row => {
+      const rate = row.toObject();
+      rate.isFresh = rate.status === 'ACTIVE' && rate.effectiveAt >= cutoff && rate.effectiveAt <= now;
+      return rate;
+    });
+    res.json({ success: true, data, pagination: { page: paging.page, limit: paging.limit, total } });
   }),
   createRate: asyncHandler(async (req, res) => {
     const { baseCurrency, quoteCurrency, rate, note } = req.body;

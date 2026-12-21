@@ -1,4 +1,4 @@
-const { isValidEmail, isValidObjectId } = require('../validators/commonValidators');
+const { isValidEmail, isValidObjectId, isValidPassword } = require('../validators/commonValidators');
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
@@ -28,7 +28,7 @@ module.exports = (config) => ({
     const email = req.body.email.trim().toLowerCase();
     const phone = (req.body.phone || '').trim();
     const password = req.body.password;
-    if (!name || name.length > 100 || !email || email.length > 254 || !isValidEmail(email) || phone.length > 30 || typeof password !== 'string' || password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) {
+    if (!name || name.length > 100 || !email || email.length > 254 || !isValidEmail(email) || phone.length > 30 || !isValidPassword(password)) {
       throw new AppError('Provide a valid name, email, optional phone, and password (at least 12 characters, maximum 72 UTF-8 bytes).');
     }
     const created = await withTransaction(async (session) => {
@@ -46,13 +46,22 @@ module.exports = (config) => ({
     if (!email || email.length > 254 || typeof password !== 'string' || Buffer.byteLength(password, 'utf8') > 72) {
       throw new AppError('A valid email and password (maximum 72 UTF-8 bytes) are required.');
     }
-    const candidate = await User.findOne({ email }).select('+passwordHash');
-    if (!candidate || candidate.status !== 'ACTIVE' || !(await candidate.verifyPassword(password))) {
+    const candidate = await User.findOne({ email }).select('+passwordHash +invitationAccepted');
+    const canSignIn = candidate && (
+      candidate.status === 'ACTIVE' ||
+      (candidate.status === 'PENDING' && candidate.invitationAccepted === true)
+    );
+    if (!canSignIn || !(await candidate.verifyPassword(password))) {
       throw new AppError('Email or password is incorrect.', 401, 'INVALID_CREDENTIALS');
     }
 
     const tokens = await withTransaction(async (session) => {
-      const user = await User.findOne({ _id: candidate._id, status: 'ACTIVE' }).session(session);
+      const user = await User.findOne({ _id: candidate._id, status: { $in: ['ACTIVE', 'PENDING'] } })
+        .select('+invitationAccepted')
+        .session(session);
+      if (user?.status === 'PENDING' && user.invitationAccepted !== true) {
+        throw new AppError('This invitation must be accepted before sign-in.', 401, 'INVITATION_REQUIRED');
+      }
       if (!user) throw new AppError('Account is unavailable.', 401);
       const refreshToken = crypto.randomBytes(48).toString('hex');
       user.refreshTokenVersion = (user.refreshTokenVersion || 0) + 1;
@@ -65,7 +74,7 @@ module.exports = (config) => ({
       return {
         accessToken: jwt.sign({ sub: user.id, ver: user.refreshTokenVersion }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' }),
         refreshToken,
-        user: { id: user.id, name: user.name, email: user.email, role: user.role, permissions: user.permissions }
+        user: { id: user.id, name: user.name, email: user.email, role: user.role, permissions: user.permissions, status: user.status }
       };
     });
     res.json({ success: true, data: tokens });
@@ -76,8 +85,8 @@ module.exports = (config) => ({
       throw new AppError('A valid userId and refreshToken are required.');
     }
     const pair = await withTransaction(async (session) => {
-      const user = await User.findById(userId).select('+refreshTokenHash +refreshTokenExpiresAt').session(session);
-      if (!user || user.status !== 'ACTIVE' || !user.refreshTokenHash || !user.refreshTokenExpiresAt || user.refreshTokenExpiresAt <= new Date() || !(await bcrypt.compare(crypto.createHmac('sha256', config.refreshSecret).update(refreshToken).digest('hex'), user.refreshTokenHash))) {
+      const user = await User.findById(userId).select('+refreshTokenHash +refreshTokenExpiresAt +invitationAccepted').session(session);
+      if (!user || !['ACTIVE', 'PENDING'].includes(user.status) || (user.status === 'PENDING' && user.invitationAccepted !== true) || !user.refreshTokenHash || !user.refreshTokenExpiresAt || user.refreshTokenExpiresAt <= new Date() || !(await bcrypt.compare(crypto.createHmac('sha256', config.refreshSecret).update(refreshToken).digest('hex'), user.refreshTokenHash))) {
         throw new AppError('Refresh token is invalid, expired or revoked.', 401, 'INVALID_REFRESH_TOKEN');
       }
       const next = crypto.randomBytes(48).toString('hex');
@@ -167,7 +176,7 @@ module.exports = (config) => ({
     const token = req.body.token;
     const newPassword = req.body.newPassword;
     if (typeof token !== 'string' || !/^[a-f0-9]{64}$/i.test(token) ||
-      typeof newPassword !== 'string' || newPassword.length < 12 || Buffer.byteLength(newPassword, 'utf8') > 72) {
+      !isValidPassword(newPassword)) {
       throw new AppError('A valid reset token and new password are required.');
     }
     const digest = crypto.createHash('sha256').update(token).digest('hex');
@@ -202,8 +211,7 @@ module.exports = (config) => ({
   changePassword: asyncHandler(async (req, res) => {
     const currentPassword = req.body.currentPassword;
     const newPassword = req.body.newPassword;
-    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' ||
-      newPassword.length < 12 || Buffer.byteLength(newPassword, 'utf8') > 72 ||
+    if (typeof currentPassword !== 'string' || !isValidPassword(newPassword) ||
       Buffer.byteLength(currentPassword, 'utf8') > 72) {
       throw new AppError('A valid current password and a new password of at least 12 characters (maximum 72 UTF-8 bytes) are required.');
     }
@@ -225,14 +233,13 @@ module.exports = (config) => ({
   }),
   getCurrentUser: (req, res) => res.json({
     success: true,
-    data: { id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role, permissions: req.user.permissions }
+    data: { id: req.user.id, name: req.user.name, email: req.user.email, role: req.user.role, permissions: req.user.permissions, status: req.user.status }
   }),
   acceptInvitation: asyncHandler(async (req, res) => {
     const { token, newPassword } = req.body;
     if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token) ||
-      typeof newPassword !== 'string' || newPassword.length < 12 ||
-      Buffer.byteLength(newPassword, 'utf8') > 72) {
-      throw new AppError('A valid invitation token and password of 12–72 UTF-8 bytes are required.');
+      !isValidPassword(newPassword)) {
+      throw new AppError('A valid invitation token and password of at least 12 characters (maximum 72 UTF-8 bytes) are required.');
     }
 
     const invitationTokenHash = crypto.createHash('sha256').update(token).digest('hex');
@@ -246,7 +253,7 @@ module.exports = (config) => ({
           invitationExpiresAt: { $gt: new Date() }
         },
         {
-          $set: { status: 'ACTIVE', passwordHash, invitationAccepted: true },
+          $set: { passwordHash, invitationAccepted: true },
           $unset: {
             invitationTokenHash: 1,
             invitationExpiresAt: 1,
@@ -263,7 +270,7 @@ module.exports = (config) => ({
       await audit({ authUser: user, ip: req.ip }, 'USER_INVITATION_ACCEPTED', 'User', user.id, {
         status: 'PENDING'
       }, {
-        status: 'ACTIVE',
+        status: 'PENDING',
         invitationAccepted: true
       }, null, session);
       return user;
@@ -271,7 +278,7 @@ module.exports = (config) => ({
 
     res.json({
       success: true,
-      message: 'Invitation accepted. You can now sign in.',
+      message: 'Invitation accepted. You can sign in now; an administrator must approve your account before you can process transactions.',
       data: {
         name: acceptedUser.name,
         email: acceptedUser.email,

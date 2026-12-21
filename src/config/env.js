@@ -18,8 +18,8 @@ function loadEnv() {
   for (const key of ['JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET']) if (process.env[key].length < 32) throw new Error(`${key} must be at least 32 characters.`);
   if (process.env.JWT_ACCESS_SECRET === process.env.JWT_REFRESH_SECRET) throw new Error('JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be different values.');
   if (process.env.JWT_ACCESS_EXPIRES_IN) console.warn('JWT_ACCESS_EXPIRES_IN is unsupported and ignored; configure access-token lifetime with ACCESS_TOKEN_MINUTES.');
-  const port = Number(process.env.PORT || 5000), accessMinutes = Number(process.env.ACCESS_TOKEN_MINUTES || 15), refreshDays = Number(process.env.REFRESH_TOKEN_DAYS || 30), bcryptRounds = Number(process.env.BCRYPT_ROUNDS || 12), loginRateLimit = Number(process.env.LOGIN_RATE_LIMIT || 10);
-  if (![port, accessMinutes, refreshDays, bcryptRounds, loginRateLimit].every(Number.isInteger) || port < 1 || port > 65535 || accessMinutes < 1 || accessMinutes > 1440 || refreshDays < 1 || refreshDays > 365 || bcryptRounds < 10 || bcryptRounds > 15 || loginRateLimit < 1 || loginRateLimit > 100) throw new Error('Invalid numeric environment configuration.');
+  const port = Number(process.env.PORT || 5000), accessMinutes = Number(process.env.ACCESS_TOKEN_MINUTES || 15), refreshDays = Number(process.env.REFRESH_TOKEN_DAYS || 30), bcryptRounds = Number(process.env.BCRYPT_ROUNDS || 12), loginRateLimit = Number(process.env.LOGIN_RATE_LIMIT || 10), rateMaxAgeHours = Number(process.env.EXCHANGE_RATE_MAX_AGE_HOURS || 24);
+  if (![port, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, rateMaxAgeHours].every(Number.isInteger) || port < 1 || port > 65535 || accessMinutes < 1 || accessMinutes > 1440 || refreshDays < 1 || refreshDays > 365 || bcryptRounds < 10 || bcryptRounds > 15 || loginRateLimit < 1 || loginRateLimit > 100 || rateMaxAgeHours < 1 || rateMaxAgeHours > 720) throw new Error('Invalid numeric environment configuration.');
   const nodeEnv = process.env.NODE_ENV || 'development';
   if (!['development', 'test', 'production'].includes(nodeEnv)) throw new Error('NODE_ENV must be development, test, or production.');
   const corsOrigins = [...new Set((process.env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean))];
@@ -57,7 +57,7 @@ function loadEnv() {
   if (hasResendDelivery && !isValidEmail(passwordResetFromEmail)) {
     throw new Error('PASSWORD_RESET_FROM_EMAIL must be a valid email address.');
   }
-  return { port, mongoUri: process.env.MONGODB_URI, accessSecret: process.env.JWT_ACCESS_SECRET, refreshSecret: process.env.JWT_REFRESH_SECRET, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, passwordResetWebhookUrl: passwordResetWebhookUrl || null, resendApiKey: resendApiKey || null, passwordResetFromEmail: passwordResetFromEmail || null, corsOrigins, businessName: process.env.BUSINESS_NAME || 'Jomma-MT', businessPhone: process.env.BUSINESS_PHONE || '', businessAddress: process.env.BUSINESS_ADDRESS || '', nodeEnv };
+  return { port, mongoUri: process.env.MONGODB_URI, accessSecret: process.env.JWT_ACCESS_SECRET, refreshSecret: process.env.JWT_REFRESH_SECRET, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, rateMaxAgeHours, passwordResetWebhookUrl: passwordResetWebhookUrl || null, resendApiKey: resendApiKey || null, passwordResetFromEmail: passwordResetFromEmail || null, corsOrigins, businessName: process.env.BUSINESS_NAME || 'Jomma-MT', businessPhone: process.env.BUSINESS_PHONE || '', businessAddress: process.env.BUSINESS_ADDRESS || '', nodeEnv };
 }
 
 module.exports = { loadEnv };

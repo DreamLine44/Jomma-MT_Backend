@@ -9,15 +9,15 @@ const schema = new mongoose.Schema({
   role: { type: String, enum: ROLES, required: true },
   permissions: [{ type: String, enum: ADMIN_PERMISSIONS }],
   status: { type: String, enum: USER_STATUSES, default: 'ACTIVE' },
+  invitationTokenHash: { type: String, select: false },
+  invitationExpiresAt: { type: Date, select: false },
+  invitationAccepted: { type: Boolean, select: false },
   refreshTokenHash: { type: String, select: false },
   refreshTokenVersion: { type: Number, default: 0 },
   financialActivityVersion: { type: Number, default: 0 },
   refreshTokenExpiresAt: { type: Date, select: false },
   passwordResetHash: { type: String, select: false },
   passwordResetExpiresAt: { type: Date, select: false },
-  invitationTokenHash: { type: String, select: false },
-  invitationExpiresAt: { type: Date, select: false },
-  invitationAccepted: { type: Boolean, default: true, select: false },
   lastLoginAt: Date
 }, { timestamps: true, strict: 'throw' });
 schema.methods.verifyPassword = function (password) { return bcrypt.compare(password, this.passwordHash); };

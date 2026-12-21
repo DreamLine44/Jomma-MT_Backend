@@ -1,141 +1,298 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const bcrypt = require('bcryptjs');
+const express = require('express');
 const mongoose = require('mongoose');
+const request = require('supertest');
 const User = require('../../src/models/User');
-const Wallet = require('../../src/models/Wallet');
 const AuditLog = require('../../src/models/AuditLog');
-const userController = require('../../src/controllers/userController');
 const authController = require('../../src/controllers/authController');
+const userController = require('../../src/controllers/userController');
+const errorHandler = require('../../src/middleware/errorHandler');
+const { requireApprovedAccount } = require('../../src/middleware/auth');
 
 function mockTransaction(t) {
-  const originalReadyState = mongoose.connection.readyState;
+  const previousReadyState = mongoose.connection.readyState;
   mongoose.connection.readyState = 1;
-  t.after(() => {
-    mongoose.connection.readyState = originalReadyState;
-  });
-  t.mock.method(mongoose, 'startSession', async () => ({
+  t.after(() => { mongoose.connection.readyState = previousReadyState; });
+  t.mock.method(mongoose, 'startSession', () => ({
     withTransaction: async work => work(),
     endSession: async () => {}
   }));
 }
 
-function response() {
-  return {
-    statusCode: 200,
-    status(code) {
-      this.statusCode = code;
-      return this;
-    },
-    json(body) {
-      this.body = body;
-      return this;
-    }
-  };
+function createApp(handler, path, actor) {
+  const app = express();
+  app.use(express.json());
+  if (actor) app.use((req, _res, next) => { req.user = actor; next(); });
+  app.post(path, handler);
+  app.use(errorHandler);
+  return app;
 }
 
-function invoke(handler, req, res) {
-  return handler(req, res, error => {
-    if (error) throw error;
-  });
-}
+test('creating a member requires an admin-provided initial password', async t => {
+  const actor = { id: '507f1f77bcf86cd799439011', _id: '507f1f77bcf86cd799439011', role: 'SUPER_ADMIN' };
+  t.mock.method(User, 'create', async () => assert.fail('Invalid member creation must not reach persistence'));
 
-test('creating a team agent persists a pending account and its wallets, returning only a hashed-token-backed invitation', async t => {
-  mockTransaction(t);
-  let inserted;
-  let wallets;
-  let auditRecord;
-  t.mock.method(User, 'create', async documents => {
-    inserted = documents[0];
-    return [{ ...inserted, _id: '507f1f77bcf86cd799439011', id: '507f1f77bcf86cd799439011', createdAt: new Date() }];
-  });
-  t.mock.method(Wallet, 'create', async documents => {
-    wallets = documents;
-    return documents;
-  });
-  t.mock.method(AuditLog, 'create', async ([record]) => {
-    auditRecord = record;
-    return [];
+  const response = await request(createApp(
+    userController({ bcryptRounds: 4 }).createUser,
+    '/users',
+    actor
+  )).post('/users').send({
+    name: 'New Agent',
+    email: 'Agent@Example.com',
+    role: 'AGENT'
   });
 
-  const res = response();
-  await invoke(userController({ bcryptRounds: 4 }).createUser, {
-    body: { name: ' New Agent ', email: 'AGENT@example.com', role: 'AGENT' },
-    user: { id: '507f191e810c19729de860ea', role: 'SUPER_ADMIN' },
-    ip: '127.0.0.1'
-  }, res);
+  assert.equal(response.status, 400);
+  assert.match(response.body.error.message, /password/i);
 
-  assert.equal(res.statusCode, 201);
-  assert.equal(res.body.data.status, 'PENDING');
-  assert.equal(inserted.name, 'New Agent');
-  assert.equal(inserted.email, 'agent@example.com');
-  assert.equal(inserted.invitationAccepted, false);
-  assert.match(inserted.passwordHash, /^\$2[aby]\$/);
-  assert.equal(wallets.length, 3);
-  assert.ok(wallets.every(wallet => String(wallet.agent) === res.body.data.id));
-  assert.match(res.body.data.invitationToken, /^[A-Za-z0-9_-]{43}$/);
-  assert.equal(inserted.invitationTokenHash, crypto.createHash('sha256').update(res.body.data.invitationToken).digest('hex'));
-  assert.equal(auditRecord.action, 'USER_INVITED');
-  assert.equal(JSON.stringify(auditRecord).includes(res.body.data.invitationToken), false);
+  const shortUnicodePassword = await request(createApp(
+    userController({ bcryptRounds: 4 }).createUser,
+    '/users',
+    actor
+  )).post('/users').send({
+    name: 'New Agent',
+    email: 'Agent@Example.com',
+    role: 'AGENT',
+    password: '😀'.repeat(6)
+  });
+  assert.equal(shortUnicodePassword.status, 400);
 });
 
-test('accepting a team invitation activates the account and consumes its token', async t => {
+test('accepting an invitation sets the password but awaits administrator approval', async t => {
   mockTransaction(t);
-  const token = crypto.randomBytes(32).toString('base64url');
-  let filter;
+  const token = 'a'.repeat(43);
+  const acceptedUser = { id: '507f191e810c19729de860ea', name: 'New Agent', email: 'agent@example.com', role: 'AGENT' };
+  let query;
   let update;
-  let auditRecord;
-  t.mock.method(User, 'findOneAndUpdate', async (query, changes) => {
-    filter = query;
+  t.mock.method(User, 'findOneAndUpdate', async (filter, changes) => {
+    query = filter;
     update = changes;
-    return { id: '507f1f77bcf86cd799439011', name: 'New Agent', email: 'agent@example.com', role: 'AGENT' };
+    return acceptedUser;
   });
-  t.mock.method(AuditLog, 'create', async ([record]) => {
-    auditRecord = record;
-    return [];
-  });
+  t.mock.method(AuditLog, 'create', async () => []);
 
-  const res = response();
-  await invoke(authController({ bcryptRounds: 4 }).acceptInvitation, {
-    body: { token, newPassword: 'a-strong-member-password' },
-    ip: '127.0.0.1'
-  }, res);
+  const response = await request(createApp(
+    authController({ bcryptRounds: 4 }).acceptInvitation,
+    '/auth/invitations/accept'
+  )).post('/auth/invitations/accept').send({ token, newPassword: 'a-secure-password-123' });
 
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.data.email, 'agent@example.com');
-  assert.equal(filter.status, 'PENDING');
-  assert.equal(filter.invitationAccepted, false);
-  assert.equal(filter.invitationTokenHash, crypto.createHash('sha256').update(token).digest('hex'));
-  assert.ok(filter.invitationExpiresAt.$gt instanceof Date);
-  assert.equal(update.$set.status, 'ACTIVE');
+  assert.equal(response.status, 200);
+  assert.equal(response.body.data.email, acceptedUser.email);
+  assert.equal(query.status, 'PENDING');
+  assert.equal(query.invitationAccepted, false);
+  assert.equal(query.invitationTokenHash, crypto.createHash('sha256').update(token).digest('hex'));
+  assert.equal(update.$set.status, undefined);
   assert.equal(update.$set.invitationAccepted, true);
-  assert.equal(await bcrypt.compare('a-strong-member-password', update.$set.passwordHash), true);
   assert.equal(update.$unset.invitationTokenHash, 1);
-  assert.equal(update.$unset.invitationExpiresAt, 1);
-  assert.equal(auditRecord.action, 'USER_INVITATION_ACCEPTED');
 });
 
-test('manual activation cannot bypass acceptance of a pending invitation', async t => {
+test('reissuing a pending invitation replaces the prior token', async t => {
   mockTransaction(t);
-  const user = {
-    id: '507f1f77bcf86cd799439011',
-    _id: '507f1f77bcf86cd799439011',
+  const invitedUser = { id: '507f191e810c19729de860ea', name: 'New Agent', email: 'agent@example.com', role: 'AGENT', status: 'PENDING' };
+  let filter;
+  let changes;
+  t.mock.method(User, 'findOneAndUpdate', async (query, update) => {
+    filter = query;
+    changes = update;
+    return invitedUser;
+  });
+  t.mock.method(AuditLog, 'create', async () => []);
+
+  const response = await request(createApp(
+    userController({}).resendInvitation,
+    '/users/:id/invitation',
+    { id: '507f1f77bcf86cd799439011', _id: '507f1f77bcf86cd799439011', role: 'ADMIN' }
+  )).post('/users/507f191e810c19729de860ea/invitation');
+
+  assert.equal(response.status, 200);
+  assert.equal(filter.status.$in.includes('PENDING'), true);
+  assert.equal(filter.status.$in.includes('DISABLED'), true);
+  assert.equal(filter.invitationAccepted, false);
+  assert.equal(changes.$set.status, 'PENDING');
+  assert.match(response.body.data.invitationToken, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(changes.$set.invitationTokenHash, crypto.createHash('sha256').update(response.body.data.invitationToken).digest('hex'));
+});
+
+test('expired or already-used invitation tokens are rejected', async t => {
+  mockTransaction(t);
+  t.mock.method(User, 'findOneAndUpdate', async () => null);
+
+  const response = await request(createApp(
+    authController({ bcryptRounds: 4 }).acceptInvitation,
+    '/auth/invitations/accept'
+  )).post('/auth/invitations/accept').send({ token: 'b'.repeat(43), newPassword: 'a-secure-password-123' });
+
+  assert.equal(response.status, 400);
+  assert.match(response.body.error.message, /invalid, expired or already used/i);
+});
+
+test('pending invitation accounts cannot sign in', async t => {
+  let passwordChecked = false;
+  const candidate = {
+    status: 'PENDING',
+    invitationAccepted: false,
+    verifyPassword: async () => { passwordChecked = true; return true; }
+  };
+  t.mock.method(User, 'findOne', () => ({ select: async () => candidate }));
+
+  const response = await request(createApp(
+    authController({}).login,
+    '/auth/login'
+  )).post('/auth/login').send({ email: 'agent@example.com', password: 'a-secure-password-123' });
+
+  assert.equal(response.status, 401);
+  assert.equal(passwordChecked, false);
+});
+
+test('accepted pending members can sign in but remain pending administrator approval', async t => {
+  mockTransaction(t);
+  const member = {
+    _id: '507f191e810c19729de860ea',
+    id: '507f191e810c19729de860ea',
+    name: 'New Agent',
+    email: 'agent@example.com',
+    role: 'AGENT',
+    status: 'PENDING',
+    invitationAccepted: true,
+    permissions: [],
+    refreshTokenVersion: 0,
+    verifyPassword: async () => true,
+    save: async () => {}
+  };
+  t.mock.method(User, 'findOne', filter => filter.email
+    ? { select: async () => member }
+    : { select: () => ({ session: async () => member }) });
+  t.mock.method(AuditLog, 'create', async () => []);
+
+  const response = await request(createApp(
+    authController({
+      accessSecret: 'a'.repeat(32),
+      refreshSecret: 'b'.repeat(32),
+      accessMinutes: 15,
+      refreshDays: 30,
+      bcryptRounds: 4
+    }).login,
+    '/auth/login'
+  )).post('/auth/login').send({ email: member.email, password: 'a-secure-password-123' });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.body.data.user.status, 'PENDING');
+  assert.ok(response.body.data.accessToken);
+});
+
+test('pending accounts cannot access business APIs until approved', async () => {
+  const pendingResponse = await request(createApp(
+    (req, res, next) => requireApprovedAccount(req, res, next),
+    '/business',
+    { status: 'PENDING' }
+  )).post('/business');
+
+  assert.equal(pendingResponse.status, 403);
+  assert.equal(pendingResponse.body.error.code, 'ACCOUNT_PENDING_APPROVAL');
+});
+
+test('administrator approval cannot bypass invitation acceptance', async t => {
+  mockTransaction(t);
+  const member = {
+    _id: '507f191e810c19729de860ea',
+    id: '507f191e810c19729de860ea',
     role: 'AGENT',
     status: 'PENDING',
     invitationAccepted: false,
-    save: async () => assert.fail('A pending account must not be saved as active')
+    save: async () => assert.fail('An unaccepted invitation must not be activated')
   };
   t.mock.method(User, 'findById', () => ({
-    select: () => ({ session: async () => user })
+    select: () => ({ session: async () => member })
   }));
 
-  await assert.rejects(
-    invoke(userController({}).updateUserStatus, {
-      params: { id: user.id },
-      body: { status: 'ACTIVE', reason: 'Enable pending member' },
-      user: { id: '507f191e810c19729de860ea', role: 'SUPER_ADMIN' }
-    }, response()),
-    error => error.code === 'INVITATION_ACCEPTANCE_REQUIRED'
+  const response = await request(createApp(
+    userController({}).updateUserStatus,
+    '/users/:id/status',
+    { id: '507f1f77bcf86cd799439011', role: 'SUPER_ADMIN' }
+  )).post('/users/507f191e810c19729de860ea/status')
+    .send({ status: 'ACTIVE', reason: 'Approve new member' });
+
+  assert.equal(response.status, 409);
+  assert.equal(response.body.error.code, 'INVITATION_ACCEPTANCE_REQUIRED');
+});
+
+test('administrator cannot activate a disabled invitation that has not been accepted', async t => {
+  mockTransaction(t);
+  const member = {
+    _id: '507f191e810c19729de860ea',
+    id: '507f191e810c19729de860ea',
+    role: 'CUSTOMER',
+    status: 'DISABLED',
+    invitationAccepted: false,
+    save: async () => assert.fail('An unaccepted invitation must not be activated')
+  };
+  t.mock.method(User, 'findById', () => ({
+    select: () => ({ session: async () => member })
+  }));
+
+  const app = createApp(
+    userController({}).updateUserStatus,
+    '/users/:id/status',
+    { id: '507f1f77bcf86cd799439011', role: 'SUPER_ADMIN' }
   );
+  for (const status of ['ACTIVE', 'SUSPENDED']) {
+    const response = await request(app).post('/users/507f191e810c19729de860ea/status')
+      .send({ status, reason: 'Reactivate member' });
+    assert.equal(response.status, 409);
+    assert.equal(response.body.error.code, 'INVITATION_ACCEPTANCE_REQUIRED');
+  }
+});
+
+test('legacy disabled accounts without an invitation flag can be reactivated', async t => {
+  mockTransaction(t);
+  const member = {
+    _id: '507f191e810c19729de860ea',
+    id: '507f191e810c19729de860ea',
+    role: 'CUSTOMER',
+    status: 'DISABLED',
+    save: async () => {}
+  };
+  t.mock.method(User, 'findById', () => ({
+    select: () => ({ session: async () => member })
+  }));
+  t.mock.method(AuditLog, 'create', async () => []);
+
+  const response = await request(createApp(
+    userController({}).updateUserStatus,
+    '/users/:id/status',
+    { id: '507f1f77bcf86cd799439011', role: 'SUPER_ADMIN' }
+  )).post('/users/507f191e810c19729de860ea/status')
+    .send({ status: 'ACTIVE', reason: 'Reactivate legacy account' });
+
+  assert.equal(response.status, 200);
+  assert.equal(member.status, 'ACTIVE');
+});
+
+test('administrator can approve a member after invitation acceptance', async t => {
+  mockTransaction(t);
+  const member = {
+    _id: '507f191e810c19729de860ea',
+    id: '507f191e810c19729de860ea',
+    role: 'CUSTOMER',
+    status: 'PENDING',
+    invitationAccepted: true,
+    save: async () => {}
+  };
+  t.mock.method(User, 'findById', () => ({
+    select: () => ({ session: async () => member })
+  }));
+  t.mock.method(AuditLog, 'create', async () => []);
+
+  const response = await request(createApp(
+    userController({}).updateUserStatus,
+    '/users/:id/status',
+    { id: '507f1f77bcf86cd799439011', role: 'SUPER_ADMIN' }
+  )).post('/users/507f191e810c19729de860ea/status')
+    .send({ status: 'ACTIVE', reason: 'Approve accepted member' });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.body.data.status, 'ACTIVE');
+  assert.equal(member.status, 'ACTIVE');
 });

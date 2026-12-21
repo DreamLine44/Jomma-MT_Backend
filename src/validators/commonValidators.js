@@ -8,8 +8,14 @@ function isValidEmail(value) {
 
 function isValidTemporaryPassword(value) {
   return typeof value === 'string'
-    && value.length >= 7
+    && Array.from(value).length >= 7
     && /\p{L}/u.test(value)
+    && Buffer.byteLength(value, 'utf8') <= 72;
+}
+
+function isValidPassword(value) {
+  return typeof value === 'string'
+    && Array.from(value).length >= 12
     && Buffer.byteLength(value, 'utf8') <= 72;
 }
 
@@ -28,4 +34,4 @@ function pagination(query, defaultLimit = 25, maxLimit = 100) {
   return { page, limit, skip: Number.isSafeInteger(skip) ? skip : 0 };
 }
 
-module.exports = { isValidEmail, isValidObjectId, isValidTemporaryPassword, pagination };
+module.exports = { isValidEmail, isValidObjectId, isValidPassword, isValidTemporaryPassword, pagination };

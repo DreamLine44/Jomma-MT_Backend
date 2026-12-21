@@ -30,7 +30,8 @@
     "helmet": "8.0.0",
     "jsonwebtoken": "9.0.2",
     "mongoose": "9.13.6",
-    "morgan": "1.12.1"
+    "morgan": "1.12.1",
+    "yazl": "3.3.1"
   },
   "devDependencies": {
     "nodemon": "3.1.7",

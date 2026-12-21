@@ -50,3 +50,16 @@ test('creates a Spanish receipt with accented text and translated payout labels'
   assert.ok(text.includes('Sí'));
   assert.ok(text.includes('Este recibo es solo un documento de referencia.'));
 });
+
+test('preserves unsupported receipt characters as visible Unicode code points', () => {
+  const pdf = buildReceiptPdf({
+    reference: 'TRF-UNICODE', status: 'APPROVED', createdAt: new Date('2026-12-19T10:00:00Z'),
+    senderName: 'Fatuŋ', recipientName: 'Recipient Example', recipientPhone: '+2201234567',
+    sourceAmountMinor: 10000, sourceCurrency: 'EUR', payoutAmountMinor: 750000, payoutCurrency: 'GMD',
+    exchangeRate: 75, approvedAt: new Date('2026-12-19T10:05:00Z')
+  });
+  const text = pdf.toString('latin1');
+
+  assert.ok(text.includes('Fatu[U+014B]'));
+  assert.ok(!text.includes('Fatuŋ'));
+});

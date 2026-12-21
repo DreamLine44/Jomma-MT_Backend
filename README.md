@@ -11,10 +11,10 @@ Jomma-MT is a backend-first remittance transfer and agent wallet accounting syst
 
 ## Setup
 1. Install Node.js 22.12+ (or 24+) and MongoDB configured as a replica set (or supported sharded cluster). The application refuses to start against a standalone MongoDB server because its financial workflows require multi-document transactions.
-2. Copy `.env.example` to `.env` (or provide variables from the deployment environment) and set a unique random access and refresh secret (32+ characters each), MongoDB URI, and allowed frontend origins. Password-reset delivery is optional: configure both `RESEND_API_KEY` and `PASSWORD_RESET_FROM_EMAIL`, or a custom HTTPS `PASSWORD_RESET_WEBHOOK_URL`, to enable it. With no provider or only one Resend setting, the production API starts normally, but password-reset requests return `503 PASSWORD_RESET_UNAVAILABLE`. For Resend, the sender address must belong to a domain verified with Resend. Shell variables take precedence. The startup loader also supports `.env.local`, `.env.<NODE_ENV>` and `.env.<NODE_ENV>.local`; never commit environment files.
+2. Copy `.env.example` to `.env` (or provide variables from the deployment environment) and set a unique random access and refresh secret (32+ characters each), MongoDB URI, and allowed frontend origins. `EXCHANGE_RATE_MAX_AGE_HOURS` defaults to 24 and controls how long a manually configured rate remains usable. Password-reset delivery is optional: configure both `RESEND_API_KEY` and `PASSWORD_RESET_FROM_EMAIL`, or a custom HTTPS `PASSWORD_RESET_WEBHOOK_URL`, to enable it. With no provider or only one Resend setting, the production API starts normally, but password-reset requests return `503 PASSWORD_RESET_UNAVAILABLE`. For Resend, the sender address must belong to a domain verified with Resend. Shell variables take precedence. The startup loader also supports `.env.local`, `.env.<NODE_ENV>` and `.env.<NODE_ENV>.local`; never commit environment files.
 3. Install: `npm ci` for repeatable deployment installs. The committed lockfile is the source of truth.
-4. Create and verify required database indexes: `npm run db:indexes` (automatic index creation is disabled in every environment; the API refuses to start if a required unique index is missing or outdated).
-5. Create the first Super Admin: `npm run seed:admin -- "Uncle Name" admin@example.com "A-Strong-Password-Here"`. For environment bootstrap, set `ADMI_NAME`, `ADMI_EMAIL`, and `ADMI_PASSWORD`; a configured `ADMI_NAME` is synchronized to the existing Super Admin on the next startup.
+4. Create and verify required database indexes: `npm run db:indexes` (automatic index creation is disabled in every environment; the API refuses to start if a required unique index is missing or outdated). See the [owner-friendly database index guide](./DATABASE-INDEXES-GUIDE.md) for when this is needed and the Railway option.
+5. Create the first Super Admin: `npm run seed:admin -- "Uncle Name" admin@example.com "A-Strong-Password-Here"`. For one-time environment bootstrap, set `ADMI_NAME`, `ADMI_EMAIL`, and `ADMI_PASSWORD`; once a Super Admin exists, the bootstrap values are ignored and never overwrite its credentials.
 6. Start: `npm run dev`; production: `npm start`.
 7. Readiness check: `GET /health` pings MongoDB and returns `503` when the database is disconnected or unavailable; `GET /health/live` checks only that the API process is running.
 
@@ -34,26 +34,28 @@ This backend is prepared as a separate Railway service using the repository-root
    - `MONGODB_URI`: a MongoDB replica-set or supported sharded-cluster URI. MongoDB Atlas is suitable when network access permits this Railway service.
    - `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET`: different, cryptographically random values of at least 32 characters each.
    - Optional password-reset delivery: configure `RESEND_API_KEY` and `PASSWORD_RESET_FROM_EMAIL` after creating a Resend API key and verifying its sender domain. Alternatively, `PASSWORD_RESET_WEBHOOK_URL` may point to a trusted HTTPS webhook that accepts the documented reset payload. Without a provider, or if only one Resend setting is present, the API still starts but password-reset requests return `503 PASSWORD_RESET_UNAVAILABLE`.
-   - `ADMI_NAME`, `ADMI_EMAIL`, and `ADMI_PASSWORD`: use these for the initial Super Admin bootstrap. The password must be 12–72 UTF-8 bytes. After the first successful bootstrap, remove all three variables. The service synchronizes the configured password at every start while these values remain set.
+   - `ADMI_NAME`, `ADMI_EMAIL`, and `ADMI_PASSWORD`: use these only for initial Super Admin bootstrap. The password must be at least 12 Unicode characters and no more than 72 UTF-8 bytes. Remove these variables after the first successful bootstrap; configured values are ignored once a Super Admin exists.
    - `CORS_ORIGINS`: set this to the exact HTTPS frontend origin, such as `https://your-frontend.up.railway.app` (no trailing slash, path, wildcard, or local HTTP origins). Production startup rejects missing or non-HTTPS origins. Multiple HTTPS origins may be comma-separated.
    - Optional receipt branding: `BUSINESS_NAME`, `BUSINESS_PHONE`, and `BUSINESS_ADDRESS`.
-3. Ensure the MongoDB deployment is reachable from Railway. Do not use a standalone MongoDB server: startup verifies transaction-capable topology and required unique indexes. Back up any existing database before index changes. For a new/empty database, install/authenticate the Railway CLI, run `railway link` from this backend checkout and select the configured backend service/environment, then run `railway run npm run db:indexes` once before the API deployment. For an existing database, review the index script and its output carefully; it refuses to replace the legacy ledger index when duplicate ledger lines are detected.
+3. Ensure the MongoDB deployment is reachable from Railway. Do not use a standalone MongoDB server: startup verifies transaction-capable topology and required unique indexes. For index setup or the optional Railway pre-deploy command, see the [owner-friendly database index guide](./DATABASE-INDEXES-GUIDE.md). Back up an existing database before changing indexes; setup stops if duplicate ledger lines prevent the required unique index.
 4. In the Railway service settings, configure the HTTP healthcheck path as `/health` and allow up to 300 seconds for startup. This endpoint checks database readiness; `/health/live` checks only that the process is alive.
 5. Generate a public HTTPS domain for the backend. After deployment, verify `https://<backend-domain>/health/live` and `https://<backend-domain>/health`; the latter must return ready/connected.
 6. Deploy the frontend as a separate Railway service, then add its exact HTTPS origin to this backend's `CORS_ORIGINS` and redeploy the backend.
 
-Keep the backend at one replica until rate limiting uses a shared store; current rate-limit counters are in-process and are not coordinated between replicas. Do not put database credentials, JWT secrets, or admin passwords in source files or Docker build arguments. Because this service requires MongoDB transactions, keep an external replica-set database and tested backups; a platform-provided database is not suitable unless its topology and transaction support are verified.
+Rate-limit counters are shared through MongoDB, so multiple API replicas use the same fixed-window buckets. Startup automatically creates and verifies the `rate_limit_buckets` TTL index if needed; the MongoDB account needs index-creation permission on first startup. `npm run db:indexes` remains necessary for the application's required unique indexes and controlled historical index migrations. Validate the one-hop `trust proxy` setting against the actual ingress/load-balancer topology so client IP limits cannot be bypassed or incorrectly shared. Do not put database credentials, JWT secrets, or admin passwords in source files or Docker build arguments. Because this service requires MongoDB transactions, keep an external replica-set database and tested backups; a platform-provided database is not suitable unless its topology and transaction support are verified.
 
 ## Financial rules
 - Funding records are separate from customer transfers. A funding record does not affect wallet spendable balance until the agent confirms it.
 - Disputed funding stays unavailable until resolved by an authorized process.
+- Configured exchange rates expire for new transfers after `EXCHANGE_RATE_MAX_AGE_HOURS` (24 hours by default); publish a fresh rate before it expires.
+- A transfer creator cannot approve or reject their own pending transfer; another authorized administrator must make that decision.
 - Assignment reserves payout funds atomically. Reassignment releases the old reservation and reserves the new agent's balance in the same transaction.
 - Payout consumes reserved funds, not available funds. The recipient-side agent confirms recipient details with a simple confirmation (no OTP). The transfer can only be paid once because payout state transition and wallet/ledger writes occur in one transaction.
 - Cancellation releases any reservation and records matching ledger lines.
 - Super Admin and appropriately permissioned Admin users can make reasoned CREDIT/DEBIT adjustments to an agent’s available balance. Every adjustment is immutable, idempotency-aware, audited and paired with balanced ledger entries; reserved funds cannot be adjusted directly.
 - Each ledger transaction uses debit/credit lines in the same currency. Ledger entries are not exposed through mutation endpoints.
 - Sender-side agents are recorded separately from recipient-side assigned agents. Both can download the approved transfer's PDF receipt; the customer account that submitted it can also download it. The receipt shows sender/recipient details, reference, both agents, amounts, exchange rate, dates and current status.
-- Receipt PDFs honor `Accept-Language: es` for Spanish labels and preserve Spanish accents; without that header they are generated in English.
+- Receipt PDFs honor `Accept-Language: es` for Spanish labels and preserve Spanish accents; characters unavailable in the built-in WinAnsi font are shown as explicit Unicode code points rather than silently removed.
 - Password reset is sent directly through Resend when `RESEND_API_KEY` and `PASSWORD_RESET_FROM_EMAIL` are configured. Email text is localized using the `Accept-Language` hint. A custom webhook remains available as an alternative and receives the same `language` hint (`en` or `es`).
 - Amounts are stored as integer minor units. EUR, GBP and GMD are kept in separate wallets.
 - Administrators manage configured exchange-rate records. Customers and agents use the latest active rate; only a Super Admin or an Admin explicitly granted `TRANSFERS_OVERRIDE_PRICING` can override the rate or payout amount; every override requires a reason. The applied values are snapshotted and reviewed before approval. Automatic rate feeds are not included.
@@ -61,18 +63,17 @@ Keep the backend at one replica until rate limiting uses a shared store; current
 ## Roles
 - `SUPER_ADMIN`: unrestricted administration.
 - `ADMIN`: access is restricted by the stored route-group permissions (`USERS_READ/WRITE`, `WALLETS_READ/FUND/ADJUST`, `TRANSFERS_READ/CREATE/APPROVE/ASSIGN/OVERRIDE_PRICING/CANCEL`, `LEDGER_READ`, `AUDIT_READ`, and `RATES_READ/WRITE`). Super Admin grants these permissions. Review the permission matrix whenever a route is added or changed.
-- `AGENT`: sees own assigned/sender-side transfers, own wallet funding and wallet summaries, wallet ledger history and paid-out transfer history; confirms/disputes funding; accepts and pays assigned transfers.
+- `AGENT`: sees own assigned/sender-side transfers, own wallet funding and wallet summaries, wallet ledger history and paid-out transfer history; confirms/disputes funding; accepts and pays assigned transfers. Can download approved receipts for transfers where they are a participating agent.
 - `CUSTOMER`: creates transfer requests and sees only their own requests.
 
 ## API overview
 Base path: `/api/v1`
 - `POST /auth/register` (development only; disabled in production), `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `GET /auth/me`
-- `POST /users`, `GET /users`, `PATCH /users/:id/status`, `PATCH /users/:id/permissions`
-- `POST /users/:id/invitation` (reissue an invitation for a pending or cancelled, unaccepted account)
-- `POST /auth/invitations/accept` (public one-time invitation acceptance)
+- `POST /users`, `GET /users`, `PATCH /users/:id` (pending member details), `POST /users/:id/invitation`, `PATCH /users/:id/status`, `PATCH /users/:id/permissions`
+- `POST /auth/invitations/accept`
 - `GET /wallets/mine`, `GET /wallets/summary`, `GET /wallets/agents/:agentId`, `GET /wallets/agents/:agentId/adjustments`, `POST /wallets/agents/:agentId/adjustments`
 - `POST /wallets/fundings`, `GET /wallets/fundings`, `POST /wallets/fundings/:id/confirm`, `/dispute`, `/cancel`
-- `POST /transfers` (admins, customers and sender-side agents), `GET /transfers`, `GET /transfers/summary`, `GET /transfers/my/receipts` (supports paginated `q` search), `GET /transfers/:id`, `GET /transfers/:id/receipt` (download PDF), `POST /transfers/:id/approve`, `/reject`, `/assign`, `/accept`, `/hold`, `/release-hold`, `/cancel`
+- `POST /transfers` (admins, customers and sender-side agents), `GET /transfers`, `GET /transfers/summary`, `GET /transfers/export` (download filtered CSV), `GET /transfers/receipts/archive` (download matching receipt PDFs as ZIP), `GET /transfers/my/receipts` (supports search, filters and sorting), `GET /transfers/:id`, `GET /transfers/:id/receipt` (download PDF), `POST /transfers/:id/approve`, `/reject`, `/assign`, `/accept`, `/hold`, `/release-hold`, `/cancel`
 - `GET /payments/mine` (agent's paid transfers), `POST /payments/transfers/:transferId/payout`, `GET /payments` (administrators)
 - `GET /ledger/mine` (agent's own wallet ledger history)
 - `GET /ledger`, `GET /ledger/reconcile`, `GET /ledger/wallet-check/:agentId`
@@ -80,12 +81,14 @@ Base path: `/api/v1`
 
 Use `Authorization: Bearer <accessToken>`. Refresh requires `userId` and the 96-character opaque `refreshToken` in the body; refresh tokens expire after `REFRESH_TOKEN_DAYS` and rotate on use. Payout requires `recipientConfirmed: true`. This is a simple agent confirmation that the recipient details have been checked against the transfer; no OTP, collection PIN, SMS code or external identity service is used. The receipt is a reference document only and never authorizes or proves payout by itself.
 
+Administrators create team accounts with an initial password of at least seven Unicode characters including a letter (maximum 72 UTF-8 bytes). Members can change it from Account Security using the stronger account-password policy. New accounts are pending and cannot access operational data or functions until approved. Share initial passwords through a trusted channel. Agent wallets are created in the same database transaction as the pending agent account. Team & Access includes a separately paginated pending-approval queue where authorized administrators can edit contact details, approve eligible members, resend unaccepted invitations, or cancel pending accounts. Edits are audited and cannot change passwords or roles. Invitation acceptance and resend remain available for legacy invitation records.
+
 ## Important limitations before live financial use
 This repository is an improved development foundation, not a certified production remittance platform. The following must be completed and independently tested before real payouts:
 1. Complete an independent role/permission review and add integration tests for every Admin route and permission combination.
 2. Configure the final receipt branding (official logo, business address and contact details) and test PDF downloads from the actual agent/customer clients.
 3. The funding dispute decision workflow (reopen/cancel), notification and audit trail are implemented. Evidence attachments and a richer dispute case-management workflow are not included.
-4. Idempotency keys are supported for transfer creation, wallet-funding creation and payout. Other state transitions use conditional state checks and return conflict responses on repeats; add replay semantics only where the client workflow requires them.
+4. Transfer creation, wallet-funding creation, wallet adjustments and payouts require a unique `Idempotency-Key` (up to 120 characters) to make retries safe. Other state transitions use conditional state checks and return conflict responses on repeats; add replay semantics only where the client workflow requires them.
 5. Add automated integration tests for funding, assignment, reassignment, cancellation, payout, duplicate payout, insufficient balance, ledger balance and transaction rollback.
 6. Review ledger account semantics and reconcile wallet snapshots against the ledger as part of deployment acceptance. Existing v1.3 payout ledger rows using `PAYOUT_CLEARING` need a controlled migration to `AGENT_WALLET_PAID_OUT` before relying on the updated paid-out wallet check.
 7. Add admin 2FA and session/device management; make password-reset delivery durable with retry/alerting; complete backup/restore drills, monitoring and independent security review.
@@ -97,23 +100,19 @@ Run `npm run check` for JavaScript syntax and local import checks, then `npm tes
 
 ## Additional completed workflows
 
-### Team invitations
-- Admins create users as `PENDING`; the API stores a random unusable initial password and returns a one-time token only to the authorized creator. Agent wallets are created in the same MongoDB transaction as the account.
-- Share the returned token through a trusted channel using the frontend invitation link. The token is stored as a hash, expires after seven days, and is invalidated on acceptance or cancellation.
-- Invitees choose their own password through `POST /api/v1/auth/invitations/accept`; successful acceptance activates the account and allows normal sign-in. Pending users cannot sign in or be manually activated.
-- The authorized user can reissue a link for a pending or cancelled-but-unaccepted account. Reissuing rotates the token and expiry, invalidating any earlier link.
-- Run `npm run db:indexes` before deploying this change. Startup verifies the partial unique invitation-token index; index initialization must complete before the updated API is started.
-
 ### Exchange rates
 - `GET /api/v1/rates/current?from=EUR&to=GMD` returns the latest active configured rate.
 - `GET /api/v1/rates` lists configured rate history (requires `RATES_READ`).
 - `POST /api/v1/rates` creates a new rate (requires `RATES_WRITE`). Rates are historical records; do not edit old rate values to rewrite previous transfers.
 - Customers and agents cannot supply exchange-rate or payout-amount overrides. They use the latest active configured rate. Only a Super Admin or an Admin with `TRANSFERS_OVERRIDE_PRICING` can explicitly override the rate and/or payout amount, and a reason is mandatory; the applied values are snapshotted on the transfer and remain subject to approval. Same-currency transfers are forced to rate 1 and equal source/payout amounts.
 
-### Customer receipts
-- `GET /api/v1/transfers/my/receipts` lists approved customer-owned transfers with receipt availability.
-- `GET /api/v1/transfers/:id/receipt` downloads a receipt for an authorized customer or either participating agent.
-- `GET /api/v1/transfers/reference/:reference/receipt` downloads by transfer reference for an authorized customer or participating agent.
+### Transaction history and receipts
+- The Transfers page is role-scoped: customers see only transfers they submitted, agents see transfers where they are the sender-side or recipient-side agent, and administrators need `TRANSFERS_READ`.
+- Filter history by status, creation date range and search term. Sort by date, reference, sent amount, payout amount or status. These same filters and sort order are applied to the page and its CSV export.
+- `GET /api/v1/transfers/export` downloads all matching visible records across pages as a spreadsheet-friendly CSV, followed by the matching record count and sent/payout totals grouped by currency (currencies are never combined). It does not expose unrelated users' transfers. Customers can use `?scope=receipts` to export only approved/otherwise receipt-eligible transfers from My Receipts.
+- `GET /api/v1/transfers/receipts/archive` downloads individual eligible PDF receipts in one ZIP, using the same role scope, status/date/search filters and sort order. It streams receipts one at a time; it returns 404 when no eligible receipts match.
+- `GET /api/v1/transfers/:id/receipt` downloads an individual PDF receipt for an authorized customer, sender-side agent or assigned recipient-side agent. `GET /api/v1/transfers/reference/:reference/receipt` supports the same access by reference. Receipts become available only after approval; cancelled transfers are eligible only if they had already been approved.
+- CSV exports contain transaction record details and exact decimal amounts; the ZIP contains the individual PDFs. Neither an export nor a receipt proves payout or authorizes collection. All data is generated from stored transfer values; clients cannot change transfer calculations through sorting or export options.
 - `BUSINESS_NAME`, `BUSINESS_PHONE`, and `BUSINESS_ADDRESS` in `.env` control receipt branding.
 
 ### Idempotency and dispute resolution

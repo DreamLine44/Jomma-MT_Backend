@@ -24,6 +24,20 @@ const REQUIRED_UNIQUE_INDEXES = [
   [LedgerEntry, { transactionId: 1, account: 1, currency: 1 }]
 ];
 
+async function ensureRateLimitIndex(collection = mongoose.connection.collection('rate_limit_buckets')) {
+  let indexes = [];
+  try {
+    indexes = await collection.indexes();
+  } catch (error) {
+    if (error.code !== 26 && error.codeName !== 'NamespaceNotFound') throw error;
+  }
+  if (indexes.some(index => index.key.expiresAt === 1 && index.expireAfterSeconds === 0)) return;
+  await collection.createIndex(
+    { expiresAt: 1 },
+    { expireAfterSeconds: 0, name: 'rate_limit_expiry_ttl' }
+  );
+}
+
 function sameKeyPattern(actual, expected) {
   const actualEntries = Object.entries(actual || {});
   const expectedEntries = Object.entries(expected);
@@ -65,6 +79,17 @@ async function verifyCriticalIndexes() {
       throw new Error('The invitation token index is outdated. Run "npm run db:indexes" to rebuild it safely.');
     }
   }
+
+  const rateLimitCollection = mongoose.connection.collection('rate_limit_buckets');
+  let rateLimitIndexes;
+  try {
+    rateLimitIndexes = await rateLimitCollection.indexes();
+  } catch (error) {
+    throw new Error(`Cannot verify rate-limit indexes after automatic setup. ${error.message}`);
+  }
+  if (!rateLimitIndexes.some(index => index.key.expiresAt === 1 && index.expireAfterSeconds === 0)) {
+    throw new Error('The MongoDB rate-limit TTL index is missing after automatic setup.');
+  }
 }
 
 async function connectDatabase(uri) {
@@ -87,8 +112,9 @@ async function connectDatabase(uri) {
     throw new Error('MongoDB must run as a replica set (or supported sharded cluster); standalone mode is unsafe for Jomma-MT financial operations.');
   }
 
+  await ensureRateLimitIndex();
   await verifyCriticalIndexes();
   console.log(`MongoDB connected and critical indexes verified: ${mongoose.connection.host}/${mongoose.connection.name}`);
 }
 
-module.exports = { connectDatabase, verifyCriticalIndexes };
+module.exports = { connectDatabase, ensureRateLimitIndex, verifyCriticalIndexes };

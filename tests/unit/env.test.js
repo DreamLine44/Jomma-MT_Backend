@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { loadEnv } = require('../../src/config/env');
 
 function withEnv(values, callback) {
-  const keys = ['MONGODB_URI', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET', 'JWT_ACCESS_EXPIRES_IN', 'NODE_ENV', 'PORT', 'ACCESS_TOKEN_MINUTES', 'REFRESH_TOKEN_DAYS', 'BCRYPT_ROUNDS', 'LOGIN_RATE_LIMIT', 'CORS_ORIGINS', 'PASSWORD_RESET_WEBHOOK_URL', 'RESEND_API_KEY', 'PASSWORD_RESET_FROM_EMAIL'];
+  const keys = ['MONGODB_URI', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET', 'JWT_ACCESS_EXPIRES_IN', 'NODE_ENV', 'PORT', 'ACCESS_TOKEN_MINUTES', 'REFRESH_TOKEN_DAYS', 'BCRYPT_ROUNDS', 'LOGIN_RATE_LIMIT', 'EXCHANGE_RATE_MAX_AGE_HOURS', 'CORS_ORIGINS', 'PASSWORD_RESET_WEBHOOK_URL', 'RESEND_API_KEY', 'PASSWORD_RESET_FROM_EMAIL'];
   const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];
   Object.assign(process.env, values);
@@ -27,6 +27,7 @@ test('loads validated Jomma-MT environment configuration', () => {
     assert.equal(config.nodeEnv, 'test');
     assert.equal(config.loginRateLimit, 10);
     assert.equal(config.refreshDays, 30);
+    assert.equal(config.rateMaxAgeHours, 24);
   });
 });
 
@@ -42,6 +43,13 @@ test('rejects reused JWT secrets and fractional numeric settings', () => {
     JWT_ACCESS_SECRET: 'a'.repeat(40),
     JWT_REFRESH_SECRET: 'b'.repeat(40),
     PORT: '5000.5'
+  }, () => assert.throws(loadEnv, /Invalid numeric/));
+
+  withEnv({
+    MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
+    JWT_ACCESS_SECRET: 'a'.repeat(40),
+    JWT_REFRESH_SECRET: 'b'.repeat(40),
+    EXCHANGE_RATE_MAX_AGE_HOURS: '721'
   }, () => assert.throws(loadEnv, /Invalid numeric/));
 });
 

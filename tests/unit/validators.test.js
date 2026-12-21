@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { isValidEmail, isValidObjectId, isValidTemporaryPassword, pagination } = require('../../src/validators/commonValidators');
+const { isValidEmail, isValidObjectId, isValidPassword, isValidTemporaryPassword, pagination } = require('../../src/validators/commonValidators');
 
 test('validates email addresses without accepting malformed values', () => {
   assert.equal(isValidEmail('person@example.com'), true);
@@ -25,7 +25,18 @@ test('accepts temporary passwords with seven or more characters and a letter', (
   assert.equal(isValidTemporaryPassword('ABC1234'), true);
   assert.equal(isValidTemporaryPassword('ñ123456'), true);
   assert.equal(isValidTemporaryPassword('abc123'), false);
+  assert.equal(isValidTemporaryPassword('a😀'.repeat(3)), false);
   assert.equal(isValidTemporaryPassword('1234567'), false);
   assert.equal(isValidTemporaryPassword('a'.repeat(73)), false);
   assert.equal(isValidTemporaryPassword(null), false);
+});
+
+test('validates account passwords by Unicode character count and UTF-8 byte limit', () => {
+  assert.equal(isValidPassword('a'.repeat(12)), true);
+  assert.equal(isValidPassword('😀'.repeat(12)), true);
+  assert.equal(isValidPassword('😀'.repeat(6)), false);
+  assert.equal(isValidPassword('😀'.repeat(18)), true);
+  assert.equal(isValidPassword('😀'.repeat(19)), false);
+  assert.equal(isValidPassword('é'.repeat(37)), false);
+  assert.equal(isValidPassword(null), false);
 });

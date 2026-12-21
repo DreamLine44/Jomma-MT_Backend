@@ -1,7 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+const { Readable, Writable } = require('node:stream');
 const Transfer = require('../../src/models/Transfer');
 const transferController = require('../../src/controllers/transferController');
+
+function mockTransaction(t) {
+  const previousReadyState = mongoose.connection.readyState;
+  mongoose.connection.readyState = 1;
+  t.after(() => { mongoose.connection.readyState = previousReadyState; });
+  t.mock.method(mongoose, 'startSession', () => ({
+    withTransaction: async work => work({}),
+    endSession: async () => {}
+  }));
+}
 
 test('transfer summary returns role-scoped status counts without transfer details', async (t) => {
   const countDocuments = t.mock.method(Transfer, 'countDocuments', async (filter) => {
@@ -100,7 +112,7 @@ test('receipt search is applied before pagination', async (t) => {
   const controller = transferController({});
 
   await controller.listMyReceipts({
-    user: { _id: 'customer-id' },
+    user: { role: 'CUSTOMER', _id: 'customer-id' },
     query: { q: '  TRF-123  ', page: '2', limit: '10' }
   }, {
     json: (body) => { response = body; }
@@ -108,13 +120,232 @@ test('receipt search is applied before pagination', async (t) => {
 
   assert.deepEqual(receivedFilter, {
     sender: 'customer-id',
-    status: { $nin: ['PENDING_APPROVAL', 'REJECTED'] },
     $or: [
-      { reference: { $regex: 'TRF-123', $options: 'i' } },
-      { senderName: { $regex: 'TRF-123', $options: 'i' } },
-      { recipientName: { $regex: 'TRF-123', $options: 'i' } },
-      { recipientPhone: { $regex: 'TRF-123', $options: 'i' } }
+      { status: { $in: ['APPROVED', 'ASSIGNED', 'PROCESSING', 'ON_HOLD', 'PAID'] } },
+      { status: 'CANCELLED', approvedAt: { $exists: true, $ne: null } }
+    ],
+    $and: [
+      {
+        $or: [
+          { recipientName: { $regex: 'TRF-123', $options: 'i' } },
+          { recipientPhone: { $regex: 'TRF-123', $options: 'i' } },
+          { senderName: { $regex: 'TRF-123', $options: 'i' } },
+          { senderPhone: { $regex: 'TRF-123', $options: 'i' } },
+          { reference: { $regex: 'TRF-123', $options: 'i' } }
+        ]
+      }
     ]
   });
   assert.deepEqual(response.pagination, { page: 2, limit: 10, total: 0 });
+});
+
+test('CSV export uses scoped, filtered, sorted records and protects spreadsheet cells', async t => {
+  const record = {
+    reference: 'TRF-TEST-1',
+    status: 'PAID',
+    createdAt: new Date('2026-01-15T12:00:00.000Z'),
+    approvedAt: new Date('2026-01-15T12:05:00.000Z'),
+    paidAt: new Date('2026-01-15T12:30:00.000Z'),
+    senderName: 'Customer Example',
+    senderPhone: '+220 1234567',
+    recipientName: '=1+1',
+    recipientPhone: '+220 7654321',
+    sourceAmountMinor: 1234,
+    sourceCurrency: 'EUR',
+    payoutAmountMinor: 5678,
+    payoutCurrency: 'GMD',
+    exchangeRate: 4.6,
+    sourceAgent: { name: 'Sender Agent' },
+    assignedAgent: { name: 'Recipient Agent' }
+  };
+  let filter;
+  let sort;
+  const query = {
+    select() { return this; },
+    populate() { return this; },
+    sort(value) { sort = value; return this; },
+    lean() { return this; },
+    cursor() { return Readable.from([record]); }
+  };
+  t.mock.method(Transfer, 'find', value => { filter = value; return query; });
+  let output = '';
+  const response = new Writable({
+    write(chunk, encoding, callback) {
+      output += chunk.toString();
+      callback();
+    }
+  });
+  const headers = {};
+  response.setHeader = (name, value) => { headers[name.toLowerCase()] = value; };
+  const controller = transferController({});
+
+  await controller.exportTransfersCsv({
+    user: { role: 'CUSTOMER', _id: 'customer-id' },
+    query: { status: 'PAID', fromDate: '2026-01-01', toDate: '2026-01-31', sortBy: 'sourceAmountMinor', sortOrder: 'asc' }
+  }, response, error => { throw error; });
+
+  assert.equal(filter.sender, 'customer-id');
+  assert.equal(filter.status, 'PAID');
+  assert.equal(filter.createdAt.$gte.toISOString(), '2026-01-01T00:00:00.000Z');
+  assert.equal(filter.createdAt.$lt.toISOString(), '2026-02-01T00:00:00.000Z');
+  assert.deepEqual(sort, { sourceAmountMinor: 1, _id: 1 });
+  assert.match(headers['content-type'], /^text\/csv/);
+  assert.match(output, /TRF-TEST-1/);
+  assert.match(output, /"'=1\+1"/);
+  assert.match(output, /"12\.34","EUR","56\.78","GMD"/);
+  assert.match(output, /"SUMMARY","Total matching records","1"/);
+  assert.match(output, /"SUMMARY","Total sent \(EUR\)".*"12\.34","EUR"/);
+  assert.match(output, /"SUMMARY","Total payout \(GMD\)".*"56\.78","GMD"/);
+});
+
+test('receipt-only transaction exports are unavailable to non-customer roles', async t => {
+  const find = t.mock.method(Transfer, 'find', () => assert.fail('No private receipt data may be queried.'));
+  const controller = transferController({});
+
+  await assert.rejects(controller.exportTransfersCsv({
+    user: { role: 'AGENT', _id: 'agent-id' },
+    query: { scope: 'receipts' }
+  }, {}, error => { throw error; }), /receipt-only exports are available to customer accounts/i);
+
+  assert.equal(find.mock.calls.length, 0);
+});
+
+test('CSV exports require administrators to have transfer-read permission', async t => {
+  const find = t.mock.method(Transfer, 'find', () => assert.fail('No transfer data may be queried.'));
+  const controller = transferController({});
+
+  await assert.rejects(controller.exportTransfersCsv({
+    user: { role: 'ADMIN', _id: 'admin-id', permissions: [] },
+    query: {}
+  }, {}, error => { throw error; }), /transfer-reading permission/i);
+
+  assert.equal(find.mock.calls.length, 0);
+});
+
+test('receipt archive contains approved participant receipts and is sent as a private ZIP', async t => {
+  const record = {
+    _id: 'transfer-id',
+    reference: 'TRF-ARCHIVE-1',
+    status: 'PAID',
+    createdAt: new Date('2026-01-15T12:00:00.000Z'),
+    senderName: 'Customer Example',
+    recipientName: 'Recipient Example',
+    recipientPhone: '+220 7654321',
+    sourceAmountMinor: 1234,
+    sourceCurrency: 'EUR',
+    payoutAmountMinor: 5678,
+    payoutCurrency: 'GMD',
+    exchangeRate: 4.6
+  };
+  let filter;
+  const cursor = Readable.from([record]);
+  cursor.close = async () => {};
+  const query = {
+    select() { return this; },
+    populate() { return this; },
+    sort() { return this; },
+    lean() { return this; },
+    cursor() { return cursor; }
+  };
+  t.mock.method(Transfer, 'countDocuments', async value => { filter = value; return 1; });
+  t.mock.method(Transfer, 'find', () => query);
+  const chunks = [];
+  const response = new Writable({
+    write(chunk, encoding, callback) {
+      chunks.push(Buffer.from(chunk));
+      callback();
+    }
+  });
+  const headers = {};
+  response.setHeader = (name, value) => { headers[name.toLowerCase()] = value; };
+  const controller = transferController({});
+
+  await controller.exportReceiptArchive({
+    user: { role: 'CUSTOMER', _id: 'customer-id', id: 'customer-id' },
+    query: { fromDate: '2026-01-01', toDate: '2026-01-31' },
+    get: () => 'en'
+  }, response, error => { throw error; });
+
+  const archive = Buffer.concat(chunks);
+  assert.equal(filter.sender, 'customer-id');
+  assert.equal(filter.createdAt.$lt.toISOString(), '2026-02-01T00:00:00.000Z');
+  assert.equal(headers['content-type'], 'application/zip');
+  assert.equal(headers['cache-control'], 'private, no-store');
+  assert.equal(archive.subarray(0, 4).toString('hex'), '504b0304');
+  assert.ok(archive.includes(Buffer.from('TRF-ARCHIVE-1')));
+});
+
+test('does not issue receipts for transfers cancelled before approval', async t => {
+  const row = { status: 'CANCELLED', sender: 'customer-id' };
+  const query = {
+    populate() { return this; },
+    then(resolve, reject) { return Promise.resolve(row).then(resolve, reject); }
+  };
+  t.mock.method(Transfer, 'findById', () => query);
+  const controller = transferController({});
+
+  await assert.rejects(controller.downloadReceipt({
+    params: { id: '507f1f77bcf86cd799439011' },
+    user: { role: 'CUSTOMER', id: 'customer-id' }
+  }, {
+    setHeader: () => assert.fail('An ineligible receipt must not be generated.'),
+    send: () => assert.fail('An ineligible receipt must not be generated.')
+  }, error => { throw error; }), /receipt becomes available after the transfer is approved/i);
+});
+
+test('does not issue receipt by reference for a transfer cancelled before approval', async t => {
+  const row = { status: 'CANCELLED', sender: 'customer-id' };
+  const query = {
+    populate() { return this; },
+    then(resolve, reject) { return Promise.resolve(row).then(resolve, reject); }
+  };
+  t.mock.method(Transfer, 'findOne', () => query);
+  const controller = transferController({});
+
+  await assert.rejects(controller.downloadReceiptByReference({
+    params: { reference: 'TRF-123' },
+    user: { role: 'CUSTOMER', id: 'customer-id' }
+  }, {
+    setHeader: () => assert.fail('An ineligible receipt must not be generated.'),
+    send: () => assert.fail('An ineligible receipt must not be generated.')
+  }, error => { throw error; }), /receipt becomes available after the transfer is approved/i);
+});
+
+test('prevents a transfer creator from approving their own transfer', async t => {
+  mockTransaction(t);
+  let filter;
+  t.mock.method(Transfer, 'findOneAndUpdate', async query => {
+    filter = query;
+    return null;
+  });
+  const controller = transferController({});
+
+  await assert.rejects(controller.approveTransfer({
+    params: { id: '507f1f77bcf86cd799439011' },
+    user: { _id: '507f1f77bcf86cd799439012' }
+  }, {
+    json: () => assert.fail('Self-approval must not succeed.')
+  }, error => { throw error; }), /created by this administrator/i);
+
+  assert.deepEqual(filter.createdBy, { $ne: '507f1f77bcf86cd799439012' });
+});
+
+test('prevents a transfer creator from rejecting their own transfer', async t => {
+  mockTransaction(t);
+  let filter;
+  t.mock.method(Transfer, 'findOneAndUpdate', async query => {
+    filter = query;
+    return null;
+  });
+  const controller = transferController({});
+
+  await assert.rejects(controller.rejectTransfer({
+    params: { id: '507f1f77bcf86cd799439011' },
+    body: { reason: 'Reviewed by creator' },
+    user: { _id: '507f1f77bcf86cd799439012' }
+  }, {
+    json: () => assert.fail('Self-rejection must not succeed.')
+  }, error => { throw error; }), /created by this administrator/i);
+
+  assert.deepEqual(filter.createdBy, { $ne: '507f1f77bcf86cd799439012' });
 });

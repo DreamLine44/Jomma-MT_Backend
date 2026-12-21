@@ -2,17 +2,24 @@
 
 const { fromMinorUnits } = require('./money');
 
-function toPdfText(value) {
+function printablePdfText(value) {
   return String(value ?? '-')
     .normalize('NFC')
-    .replace(/[^\x20-\x7E\u00A0-\u00FF]/g, '')
+    .replace(/[^\x20-\x7E\u00A0-\u00FF]/gu, character => {
+      if (/\s/u.test(character)) return ' ';
+      return `[U+${character.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`;
+    });
+}
+
+function toPdfText(value) {
+  return printablePdfText(value)
     .replace(/\\/g, '\\\\')
     .replace(/\(/g, '\\(')
     .replace(/\)/g, '\\)');
 }
 
 function wrapText(value, maxLength = 88) {
-  const words = String(value ?? '-').replace(/\s+/g, ' ').trim().split(' ');
+  const words = printablePdfText(value).replace(/\s+/g, ' ').trim().split(' ');
   const lines = [];
   let line = '';
 

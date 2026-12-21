@@ -8,6 +8,16 @@ const rateLimit = require('express-rate-limit');
 const { randomUUID } = require('crypto');
 const errorHandler = require('./middleware/errorHandler');
 const AppError = require('./utils/AppError');
+const MongoRateLimitStore = require('./services/mongoRateLimitStore');
+
+function createRateLimiter(config, prefix, options) {
+  const store = typeof config.rateLimitStoreFactory === 'function'
+    ? config.rateLimitStoreFactory(prefix, options.windowMs)
+    : config.nodeEnv === 'test'
+      ? undefined
+      : new MongoRateLimitStore({ prefix });
+  return rateLimit({ ...options, store });
+}
 
 function createApp(config) {
   const app = express();
@@ -46,13 +56,14 @@ function createApp(config) {
     app.use(morgan(':request-id :remote-addr :method :path-only :status :response-time ms'));
   }
 
-  app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
-  app.use('/api/v1/auth/register', rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));
-  app.use('/api/v1/auth/login', rateLimit({ windowMs: 15 * 60 * 1000, limit: config.loginRateLimit, standardHeaders: 'draft-7', legacyHeaders: false }));
-  app.use('/api/v1/auth/refresh', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: 'draft-7', legacyHeaders: false }));
-  app.use('/api/v1/auth/invitations/accept', rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));
-  app.use('/api/v1/auth/password-reset/request', rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));
-  app.use('/api/v1/auth/password-reset/confirm', rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }));
+  const rateLimitWindowMs = 15 * 60 * 1000;
+  app.use('/api', createRateLimiter(config, 'api', { windowMs: rateLimitWindowMs, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
+  app.use('/api/v1/auth/register', createRateLimiter(config, 'register', { windowMs: rateLimitWindowMs, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));
+  app.use('/api/v1/auth/login', createRateLimiter(config, 'login', { windowMs: rateLimitWindowMs, limit: config.loginRateLimit, standardHeaders: 'draft-7', legacyHeaders: false }));
+  app.use('/api/v1/auth/refresh', createRateLimiter(config, 'refresh', { windowMs: rateLimitWindowMs, limit: 30, standardHeaders: 'draft-7', legacyHeaders: false }));
+  app.use('/api/v1/auth/invitations/accept', createRateLimiter(config, 'invitation-accept', { windowMs: rateLimitWindowMs, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));
+  app.use('/api/v1/auth/password-reset/request', createRateLimiter(config, 'password-reset-request', { windowMs: rateLimitWindowMs, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));
+  app.use('/api/v1/auth/password-reset/confirm', createRateLimiter(config, 'password-reset-confirm', { windowMs: rateLimitWindowMs, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }));
 
   app.get('/health/live', (req, res) => res.json({ success: true, status: 'alive', timestamp: new Date().toISOString() }));
   app.get('/health', async (req, res) => {

@@ -1,7 +1,7 @@
-# Jomma-MT — Re-audit and hardening report (2026-12-20)
+# Jomma-MT — Re-audit and hardening report (updated 2026-12-21)
 
-**Scope:** Backend and frontend source review, targeted fixes, tests, production dependency audit, OpenAPI validation, and a read-only live database/readiness check.
-**Database:** Existing local configuration was used without printing or changing credentials. MongoDB connectivity and required indexes were verified; no customer or accounting documents were read or modified during this check. Index metadata had previously been updated through `npm run db:indexes`.
+**Scope:** Backend and frontend source review, targeted fixes, tests, production dependency audit, OpenAPI validation, and follow-up remediation verification. The live database/readiness check below was performed on 2026-12-20, not during the 2026-12-21 code changes.
+**Database:** During the 2026-12-20 check, existing local configuration was used without printing or changing credentials. MongoDB connectivity and required indexes were verified; no customer or accounting documents were read or modified. Index metadata had previously been updated through `npm run db:indexes`. No live database was accessed during the 2026-12-21 remediation verification.
 **Assessment:** Improved and verified, but not production-certified. Outstanding operational, integration, and regulatory work remains listed below.
 
 ## Repository recovery
@@ -28,7 +28,22 @@
 - Customer receipt search now runs server-side across reference/name/phone before pagination, and validates query types and lengths.
 - The frontend API client now rejects successful HTML, malformed JSON, unexpected JSON envelopes and incomplete refresh responses instead of treating them as successful requests.
 - The workspace sidebar navigation now scrolls independently on short viewports, supports an accessible desktop collapse/reopen toggle, and keeps its mobile drawer behavior. Creating a team member resets user pagination and reloads the team and active-agent counts so the new account is visible immediately.
+- Confirmed the team onboarding model: administrators create pending member accounts with an initial password; members can sign in and change their password while pending, but operational access remains blocked until administrator approval. Legacy invitation acceptance remains available for accounts created by the previous invitation flow.
+- Enforced the OpenAPI-required `Idempotency-Key` for transfer, funding and wallet-adjustment creation and added regression tests for missing keys.
 - The frontend Docker build accepts `VITE_API_BASE_URL` as a build argument. Deployment docs now clarify that the included Nginx serves static assets only; same-origin deployments need an external `/api/v1` proxy. Added backend CI for install, syntax/import checks, tests and dependency audit.
+- Transfer creators can no longer approve or reject their own pending transfers; the UI also hides those actions from the creator.
+- Customer receipt search/download now excludes transfers cancelled before approval. Previously approved transfers retain receipt eligibility if later cancelled.
+- Exchange rates older than `EXCHANGE_RATE_MAX_AGE_HOURS` (24 hours by default) are rejected for lookups and new transfers. Rate history now marks active but stale rates so the UI does not present them as usable.
+- Environment bootstrap credentials now create the first Super Admin only and cannot overwrite an existing Super Admin at startup.
+- Notifications are paginated, while unread badges/counts use the complete server-side unread total rather than the visible page. The customer in-progress metric includes on-hold transfers.
+- Transfers held during processing preserve and restore their prior state, and cannot be cancelled while held. Transfer and funding idempotent retries replay the original record before checking mutable agent eligibility.
+- Admin member creation confirms the initial password before submission. Help text directs members to change that password through Account Security.
+- Unsupported characters in generated PDF receipts are shown using explicit Unicode code-point notation rather than silently disappearing. This preserves character identity but is not full Unicode font rendering.
+- Transfer history is filterable by status and creation-date range and sortable by date, reference, sent amount, payout amount or status. The same validated, role-scoped query drives visible pages and a streamed CSV export covering all matching pages.
+- Customers can export receipt-eligible history separately. Agents can export only transfers where they are assigned recipient-side or sender-side agents; customers remain limited to their own transfers, and administrators need `TRANSFERS_READ`. CSV values use exact minor-unit amounts, include record counts and sent/payout totals grouped by currency (never mixed-currency totals), are protected against spreadsheet formula injection, and are served with private/no-store caching.
+- Individual approved-transfer PDFs remain available to the submitting customer and participating agents; the UI now offers them only when the transfer is eligible. Admins with transfer-read access can also download them. A role-scoped ZIP endpoint bundles all eligible individual PDFs for the selected filters and streams one receipt at a time.
+- Production rate limits now use atomic fixed-window buckets in shared MongoDB storage, so multiple API replicas share counters. Startup automatically creates and verifies the rate-limit TTL index when needed; the DB user needs index-creation privilege on first setup. Tests retain the in-memory store. Validate the existing one-hop proxy/IP configuration against the actual ingress before deployment.
+- The receipts archive uses the maintained `yazl` ZIP writer and streams each authorized PDF sequentially. The dependency audit is clean after excluding the vulnerable Archiver versions initially evaluated.
 
 ## Changes made in v1.7.0
 
@@ -70,26 +85,28 @@
 
 ## Verification performed
 
-- Latest backend `npm test`: 41 passed, 0 failed, 1 replica-set integration test skipped because `TEST_MONGODB_URI` was deliberately unset; no database was accessed. `npm run check` passed — syntax check for 66 JavaScript files and local import check for 67 files.
-- Latest frontend `npm test`: 17 passed; `npm run lint` and `npm run build` passed. Vite's resolved development host is `127.0.0.1`.
-- Full `npm audit`: 0 vulnerabilities reported for both packages.
-- A prior same-day verification parsed the OpenAPI YAML and passed a read-only MongoDB connectivity/index check with `/health` returning ready. Those external checks were not repeated during this cleanup pass.
+- 2026-12-21 latest backend `npm test`: 79 passed, 0 failed, 1 replica-set integration test skipped because `TEST_MONGODB_URI` was unset; no database was accessed. `npm run check` passed — syntax check for 75 JavaScript files and local import check for 76 files.
+- 2026-12-21 latest frontend `npm test`: 19 passed; `npm run lint` and `npm run build` passed. Vite's resolved development host is `127.0.0.1`.
+- OpenAPI YAML parsed successfully after documenting the transaction filters and CSV export.
+- Latest backend dependency audit: 0 vulnerabilities. Frontend dependency audit was last confirmed at 0 vulnerabilities on 2026-12-20 and was not rerun during this follow-up.
+- OpenAPI parsing and the read-only MongoDB connectivity/index check with `/health` returning ready were performed on 2026-12-20; those external checks were not repeated during this follow-up.
 - Docker and Nginx executables are unavailable in this environment, so container configuration could not be validated with their native config/test commands.
 
 ## Remaining blockers — not certified for live operation
 
 1. **Reset delivery:** configure and verify a production Resend sender domain/API key or a trusted HTTPS webhook to enable recovery. Without one, password-reset requests are unavailable. Delivery is not durable yet: retries, queueing, delivery monitoring and alerting remain to be implemented.
-2. **Rate-limit deployment:** current rate limits use in-process storage; use a shared store for multiple API instances and validate proxy/IP configuration in the production topology.
+2. **Database/proxy deployment:** configure Railway's backend service to run `npm run db:indexes` as its pre-deploy command if you want application indexes applied automatically on every deployment. Duplicate ledger records intentionally block unsafe unique-index creation and require manual reconciliation. The rate-limit TTL index is created automatically at API startup if missing. Verify the production ingress/load-balancer topology against the one-hop `trust proxy` setting; incorrect proxy trust can cause requests to be grouped by the wrong IP or allow clients to influence rate-limit identity.
 3. **Integration and concurrency testing:** run the skipped transaction suite only against a disposable MongoDB replica set. Add broader endpoint-level tests for permissions, funding, assignment/reassignment, payout retries, concurrent reservations, receipts and reconciliation. Never point destructive integration tests at production data.
 4. **Frontend integration:** run authenticated end-to-end flows against a staging API and verify responsive desktop/mobile behavior in real browsers; current frontend tests/build/lint do not prove all role/API combinations work in deployment.
    - Review remaining dynamic backend errors and content for complete Spanish coverage; unknown server-generated messages may remain in English.
 5. **Container validation:** validate Docker builds, Nginx syntax, CSP compatibility, health checks and shutdown behavior in the actual deployment environment. The frontend image requires either a build-time API origin or an external same-origin `/api/v1` reverse-proxy route; validate this routing against the actual deployment.
-6. **Security operations:** rotate the database, JWT and administrator credentials previously exposed in chat; add administrator 2FA and session/device management; complete independent security review, monitoring/alerting, incident response, encrypted backups and restore drills. `ADMI_*` bootstrap credentials are reapplied on every server start while configured, so changing the password in the app alone will not persist across restarts.
+6. **Security operations:** rotate database, JWT and administrator credentials that were committed or otherwise exposed, and coordinate repository-history cleanup; add administrator 2FA and session/device management; complete independent security review, monitoring/alerting, incident response, encrypted backups and restore drills. `ADMI_*` values are create-only bootstrap credentials now, but should still be removed from deployment configuration after the first Super Admin is created.
 7. **Accounting acceptance:** reconcile opening balances and historical ledger treatment, validate funding evidence, rate governance, agent statements and ledger-to-wallet reconciliation with the accounting owner. Back up before any legacy payout-ledger migration.
 8. **Payments and regulation:** the software records transfer and payout workflows but does not move money or connect to payment rails. Confirm applicable Spain and The Gambia licensing, partner, AML/KYC and consumer-protection requirements with qualified professionals before live use.
 9. **Configuration:** `JWT_ACCESS_EXPIRES_IN` is not supported. Use `ACCESS_TOKEN_MINUTES`; the application emits a startup warning when the unsupported name is set.
 10. **Independent acceptance:** perform operational, security and accounting reviews before handling real funds.
+11. **Beneficiary identity:** a beneficiary is currently stored as transfer contact details, not as an authenticated user linked to the transfer. Direct beneficiary sign-in/download needs a verified account-linking or one-time-code workflow; do not grant access based on a transfer reference alone.
 
 ## Assessment
 
-The earlier v1.7.0 work added balanced-ledger posting validation and stronger payout recipient confirmation. This re-audit adds authentication/readiness hardening, reset-flow privacy and production configuration checks, deployment/runtime updates, and frontend loading improvements. The available unit suites, frontend lint/build, dependency audits, OpenAPI parse, and live read-only readiness check pass. The system is **not production-certified**: end-to-end integration, durable reset delivery, distributed rate limiting, deployment validation, operational controls, accounting acceptance, and regulatory/independent reviews remain required. No audit can guarantee that every possible defect has been eliminated.
+The earlier v1.7.0 work added balanced-ledger posting validation and stronger payout recipient confirmation. This re-audit adds authentication/readiness hardening, reset-flow privacy and production configuration checks, deployment/runtime updates, frontend loading improvements, and the 2026-12-21 financial workflow, receipt/rate freshness, transaction history/archive, and shared rate-limit remediations listed above. Backend and frontend tests, backend syntax/import checks, OpenAPI parsing, frontend lint/build, and the latest backend dependency audit pass. The live read-only readiness check was last performed on 2026-12-20 and not repeated after the rate-limit store change. The system is **not production-certified**: endpoint-level integration, durable reset delivery, pre-deploy verification, proxy/IP validation, operational controls, accounting acceptance, and regulatory/independent reviews remain required. No audit can guarantee that every possible defect has been eliminated.

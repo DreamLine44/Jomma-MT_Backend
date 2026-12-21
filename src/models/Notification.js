@@ -7,4 +7,5 @@ const schema = new mongoose.Schema({
   readAt: Date
 }, { timestamps: true, strict: 'throw' });
 schema.index({ user: 1, createdAt: -1 });
+schema.index({ user: 1, readAt: 1 });
 module.exports = mongoose.model('Notification', schema);

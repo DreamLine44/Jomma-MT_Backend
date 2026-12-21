@@ -19,22 +19,31 @@ components:
         name: { type: string, minLength: 1, maxLength: 100 }
         email: { type: string, format: email, maxLength: 254 }
         phone: { type: string, maxLength: 30 }
-        password: { type: string, minLength: 12, description: Maximum 72 UTF-8 bytes }
+        password: { type: string, minLength: 12, description: At least 12 characters; maximum 72 UTF-8 bytes }
     TeamUserCreate:
       type: object
-      required: [name, email, role]
+      required: [name, email, role, password]
       properties:
         name: { type: string, minLength: 1, maxLength: 100 }
         email: { type: string, format: email, maxLength: 254 }
         phone: { type: string, maxLength: 30 }
         role: { type: string, enum: [ADMIN, AGENT, CUSTOMER] }
         permissions: { type: array, items: { type: string } }
-    InvitationAcceptance:
+        password: { type: string, minLength: 7, description: Initial password must include a letter; maximum 72 UTF-8 bytes }
+    PendingMemberUpdate:
+      type: object
+      required: [name, email, reason]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        email: { type: string, format: email, maxLength: 254 }
+        phone: { type: string, maxLength: 30 }
+        reason: { type: string, minLength: 5, maxLength: 500 }
+    InvitationAccept:
       type: object
       required: [token, newPassword]
       properties:
         token: { type: string, minLength: 43, maxLength: 43, description: One-time invitation token from the secure link }
-        newPassword: { type: string, minLength: 12, description: Member-chosen password; maximum 72 UTF-8 bytes }
+        newPassword: { type: string, minLength: 12, description: At least 12 characters; maximum 72 UTF-8 bytes }
     LoginRequest:
       type: object
       required: [email, password]
@@ -109,19 +118,6 @@ paths:
       responses:
         '200': { description: Authenticated }
         '401': { description: Invalid credentials }
-  /auth/invitations/accept:
-    post:
-      security: []
-      summary: Accept a one-time team invitation and activate the pending account
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/InvitationAcceptance' }
-      responses:
-        '200': { description: Invitation accepted; member can now sign in }
-        '400': { description: Invitation token is invalid, expired or already used }
-        '429': { description: Invitation acceptance rate limit exceeded }
   /auth/refresh:
     post:
       security: []
@@ -129,6 +125,19 @@ paths:
       responses:
         '200': { description: Tokens rotated }
         '401': { description: Invalid or revoked refresh token }
+  /auth/invitations/accept:
+    post:
+      security: []
+      summary: Accept a one-time team invitation and set the member's password; administrator approval is still required
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InvitationAccept' }
+      responses:
+        '200': { description: Invitation accepted; member can sign in but remains unable to access the workspace until approved }
+        '400': { description: Invitation invalid, expired or already used }
+        '429': { description: Invitation acceptance rate limit exceeded }
   /auth/change-password:
     post:
       summary: Change the authenticated user's password and revoke all existing sessions
@@ -153,18 +162,45 @@ paths:
         '429': { description: Password-reset confirmation rate limit exceeded }
   /users:
     post:
-      summary: Create a pending team account (admins); Super Admin may create admins
+      summary: Create a pending member account with an admin-set initial password; agent wallets are created atomically
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/TeamUserCreate' }
       responses:
-        '201': { description: Pending user created; response contains a one-time invitation token and expiry }
+        '201': { description: Pending account created; member may sign in and change their password, but administrator approval is required before operational access }
+        '409': { description: Email already registered }
     get:
       summary: List users (admins)
+      parameters:
+        - in: query
+          name: status
+          schema: { type: string, enum: [ACTIVE, PENDING, SUSPENDED, DISABLED] }
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100 }
       responses:
         '200': { description: User list }
+  /users/{id}:
+    patch:
+      summary: Edit name, email or phone for a pending member; a reason is required, changes are audited, and changing an unaccepted invitation email invalidates its token
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PendingMemberUpdate' }
+      responses:
+        '200': { description: Pending member details updated }
+        '409': { description: Member is no longer pending or email already exists }
   /wallets/mine:
     get:
       summary: Get the authenticated agent's wallet balances
@@ -231,8 +267,87 @@ paths:
         - in: query
           name: q
           schema: { type: string, maxLength: 80 }
+        - in: query
+          name: status
+          schema: { type: string, enum: [PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
+        - in: query
+          name: fromDate
+          schema: { type: string, format: date }
+        - in: query
+          name: toDate
+          schema: { type: string, format: date }
+        - in: query
+          name: sortBy
+          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor], default: createdAt }
+        - in: query
+          name: sortOrder
+          schema: { type: string, enum: [asc, desc], default: desc }
       responses:
         '200': { description: Transfer list }
+  /transfers/export:
+    get:
+      summary: Download all matching role-visible transfer records as CSV
+      description: Customers may use scope=receipts to export only receipt-eligible transfers. Agents see only assigned and sender-side records. Administrators require TRANSFERS_READ.
+      parameters:
+        - in: query
+          name: scope
+          schema: { type: string, enum: [all, receipts], default: all }
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 80 }
+        - in: query
+          name: status
+          schema: { type: string, enum: [PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
+        - in: query
+          name: fromDate
+          schema: { type: string, format: date }
+        - in: query
+          name: toDate
+          schema: { type: string, format: date }
+        - in: query
+          name: sortBy
+          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor], default: createdAt }
+        - in: query
+          name: sortOrder
+          schema: { type: string, enum: [asc, desc], default: desc }
+      responses:
+        '200':
+          description: UTF-8 CSV containing all matching transfer records and totals grouped by currency
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '403': { description: The role may not access the requested export scope }
+  /transfers/receipts/archive:
+    get:
+      summary: Download eligible role-visible PDF receipts in a ZIP archive
+      description: Uses the authenticated role's transfer scope and the same search, status, date and sort filters as the transfer list. Returns 404 when no eligible receipts match.
+      parameters:
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 80 }
+        - in: query
+          name: status
+          schema: { type: string, enum: [PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
+        - in: query
+          name: fromDate
+          schema: { type: string, format: date }
+        - in: query
+          name: toDate
+          schema: { type: string, format: date }
+        - in: query
+          name: sortBy
+          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor], default: createdAt }
+        - in: query
+          name: sortOrder
+          schema: { type: string, enum: [asc, desc], default: desc }
+      responses:
+        '200':
+          description: ZIP archive of individual PDF receipts
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        '403': { description: The role lacks permission for the requested records }
+        '404': { description: No approved receipts match the filters }
   /transfers/summary:
     get:
       summary: Get transfer totals and status counts for the authenticated role
@@ -266,7 +381,7 @@ paths:
         '409': { description: Receipt is not available until approval }
   /transfers/{id}/approve:
     post:
-      summary: Admin approves a transfer
+      summary: Admin approves a transfer created by another user
       parameters:
         - in: path
           name: id
@@ -274,6 +389,7 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: Transfer approved }
+        '409': { description: Transfer is not pending or the approver created it }
   /transfers/{id}/assign:
     post:
       summary: Admin assigns transfer and reserves agent funds
@@ -416,10 +532,10 @@ paths:
         '409': { description: Funding is not disputed }
   /rates/current:
     get:
-      summary: Get the current configured exchange rate for a currency pair
+      summary: Get a current configured exchange rate (rates older than EXCHANGE_RATE_MAX_AGE_HOURS are unavailable)
       responses:
         '200': { description: Current rate }
-        '404': { description: No active rate configured }
+        '404': { description: No fresh active rate configured }
   /rates:
     get:
       summary: List exchange-rate history (RATES_READ)
@@ -441,6 +557,21 @@ paths:
         - in: query
           name: q
           schema: { type: string, maxLength: 80 }
+        - in: query
+          name: status
+          schema: { type: string, enum: [PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
+        - in: query
+          name: fromDate
+          schema: { type: string, format: date }
+        - in: query
+          name: toDate
+          schema: { type: string, format: date }
+        - in: query
+          name: sortBy
+          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor], default: createdAt }
+        - in: query
+          name: sortOrder
+          schema: { type: string, enum: [asc, desc], default: desc }
       responses:
         '200': { description: Customer transfer receipts }
   /transfers/reference/{reference}/receipt:
@@ -460,9 +591,16 @@ paths:
         '200': { description: Paid transfers }
   /notifications:
     get:
-      summary: List the authenticated user's notifications
+      summary: List a page of the authenticated user's notifications and return the full unread count
+      parameters:
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1, default: 1 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
       responses:
-        '200': { description: Notifications }
+        '200': { description: Paginated notifications and unreadCount }
   /notifications/{id}/read:
     patch:
       summary: Mark one of the authenticated user's notifications as read
@@ -487,7 +625,7 @@ paths:
         '409': { description: Funding is no longer cancellable }
   /users/{id}/status:
     patch:
-      summary: Suspend, disable or reactivate an accepted account; pending invitations may only be cancelled
+      summary: Approve a pending member, cancel an unaccepted legacy invitation, or change an active account status
       parameters:
         - in: path
           name: id
@@ -495,7 +633,18 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: Account status updated }
-        '409': { description: Agent has active transfers, reservations or unresolved funding }
+        '409': { description: Invitation must be accepted before approval, or agent has active transfers, reservations or unresolved funding }
+  /users/{id}/invitation:
+    post:
+      summary: Reissue the one-time invitation for an existing pending or cancelled legacy invitation
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: New one-time invitation token and expiry }
+        '404': { description: Pending invitation not found }
   /users/{id}/permissions:
     patch:
       summary: Super Admin updates an Admin permission set; a reason is required

@@ -1,13 +1,13 @@
 const express = require('express');
 const validateObjectId = require('../middleware/validateObjectId');
-const { authenticate, allowRoles } = require('../middleware/auth');
+const { authenticate, allowRoles, requireApprovedAccount } = require('../middleware/auth');
 const ledgerController = require('../controllers/ledgerController');
 
 module.exports = (config) => {
   const router = express.Router();
   const controller = ledgerController(config);
 
-  router.use(authenticate(config));
+  router.use(authenticate(config), requireApprovedAccount);
   router.get('/mine', allowRoles('AGENT'), controller.listMyLedgerEntries);
   router.use(allowRoles('SUPER_ADMIN', 'ADMIN'));
   router.get('/', controller.listLedgerEntries);

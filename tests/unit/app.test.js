@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const request = require('supertest');
 const mongoose = require('mongoose');
+const rateLimit = require('express-rate-limit');
 const { createApp } = require('../../src/app');
 
 async function withConnection(db, callback) {
@@ -37,7 +38,8 @@ test('disables public customer registration in production', async () => {
   const app = createApp({
     nodeEnv: 'production',
     corsOrigins: ['https://app.example.com'],
-    loginRateLimit: 10
+    loginRateLimit: 10,
+    rateLimitStoreFactory: () => new rateLimit.MemoryStore()
   });
 
   const response = await request(app)

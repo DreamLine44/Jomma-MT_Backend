@@ -41,7 +41,7 @@ function authenticate(config) {
 
       if (
         !user ||
-        user.status !== 'ACTIVE' ||
+        !['ACTIVE', 'PENDING'].includes(user.status) ||
         payload.ver !== user.refreshTokenVersion
       ) {
         throw new AppError(
@@ -90,4 +90,15 @@ function allowPermission(permission) {
   };
 }
 
-module.exports = { authenticate, allowRoles, allowPermission, requiredPermission };
+function requireApprovedAccount(req, res, next) {
+  if (req.user.status !== 'ACTIVE') {
+    return next(new AppError(
+      'Your account is awaiting administrator approval. You can sign in and change your password, but transactions are unavailable until your account is approved.',
+      403,
+      'ACCOUNT_PENDING_APPROVAL'
+    ));
+  }
+  return next();
+}
+
+module.exports = { authenticate, allowRoles, allowPermission, requireApprovedAccount, requiredPermission };

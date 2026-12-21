@@ -57,6 +57,11 @@ async function main() {
     await Model.createIndexes();
     console.log(`Indexes ready: ${Model.collection.collectionName}`);
   }
+  await mongoose.connection.collection('rate_limit_buckets').createIndex(
+    { expiresAt: 1 },
+    { expireAfterSeconds: 0, name: 'rate_limit_expiry_ttl' }
+  );
+  console.log('Indexes ready: rate_limit_buckets');
 }
 
 main().catch((error) => {

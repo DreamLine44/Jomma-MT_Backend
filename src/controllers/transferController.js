@@ -1,6 +1,9 @@
 const { CURRENCIES, TRANSFER_STATUSES } = require('../constants/domain');
 const { isValidObjectId, pagination } = require('../validators/commonValidators');
+const { Readable } = require('node:stream');
+const { finished, pipeline } = require('node:stream/promises');
 const crypto = require('crypto');
+const yazl = require('yazl');
 const Transfer = require('../models/Transfer');
 const User = require('../models/User');
 const Wallet = require('../models/Wallet');
@@ -16,6 +19,154 @@ const ExchangeRate = require('../models/ExchangeRate');
 
 function getReceiptLanguage(req) {
   return /^es(?:-|,|;|$)/i.test(String(req.get('accept-language') || '')) ? 'es' : 'en';
+}
+
+function canIssueReceipt(transfer) {
+  return ['APPROVED', 'ASSIGNED', 'PROCESSING', 'ON_HOLD', 'PAID'].includes(transfer.status) ||
+    (transfer.status === 'CANCELLED' && Boolean(transfer.approvedAt));
+}
+
+function requireTransferRead(req) {
+  if (req.user.role === 'ADMIN' && !(Array.isArray(req.user.permissions) && req.user.permissions.includes('TRANSFERS_READ'))) {
+    throw new AppError('Your account does not have transfer-reading permission.', 403);
+  }
+}
+
+function parseDateFilter(value, label) {
+  if (value === undefined) return null;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new AppError(`Invalid ${label} date. Use YYYY-MM-DD.`);
+  }
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) {
+    throw new AppError(`Invalid ${label} date. Use YYYY-MM-DD.`);
+  }
+  return parsed;
+}
+
+function buildTransferQuery(req, { receiptsOnly = false } = {}) {
+  const filter = {};
+  if (req.user.role === 'AGENT') filter.$and = [{ $or: [{ assignedAgent: req.user._id }, { sourceAgent: req.user._id }] }];
+  if (req.user.role === 'CUSTOMER') filter.sender = req.user._id;
+
+  if (receiptsOnly) {
+    filter.$or = [
+      { status: { $in: ['APPROVED', 'ASSIGNED', 'PROCESSING', 'ON_HOLD', 'PAID'] } },
+      { status: 'CANCELLED', approvedAt: { $exists: true, $ne: null } }
+    ];
+  }
+  if (req.query.status !== undefined) {
+    if (typeof req.query.status !== 'string' || !TRANSFER_STATUSES.includes(req.query.status)) throw new AppError('Invalid transfer status filter.');
+    filter.status = req.query.status;
+  }
+  if (req.query.reference !== undefined) {
+    if (typeof req.query.reference !== 'string' || req.query.reference.length > 40) throw new AppError('Invalid transfer reference filter.');
+    filter.reference = req.query.reference;
+  }
+  if (req.query.agentId !== undefined && ['SUPER_ADMIN', 'ADMIN'].includes(req.user.role)) {
+    if (!isValidObjectId(req.query.agentId)) throw new AppError('Invalid agent ID filter.');
+    (filter.$and ||= []).push({ $or: [{ assignedAgent: req.query.agentId }, { sourceAgent: req.query.agentId }] });
+  }
+  if (req.query.q !== undefined) {
+    if (typeof req.query.q !== 'string' || req.query.q.length > 80) throw new AppError('Invalid transfer search query.');
+    const q = req.query.q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (q) (filter.$and ||= []).push({ $or: ['recipientName', 'recipientPhone', 'senderName', 'senderPhone', 'reference'].map(field => ({ [field]: { $regex: q, $options: 'i' } })) });
+  }
+
+  const fromDate = parseDateFilter(req.query.fromDate, 'start');
+  const toDate = parseDateFilter(req.query.toDate, 'end');
+  if (fromDate && toDate && fromDate > toDate) throw new AppError('Start date must be on or before end date.');
+  if (fromDate || toDate) {
+    filter.createdAt = {};
+    if (fromDate) filter.createdAt.$gte = fromDate;
+    if (toDate) {
+      const endExclusive = new Date(toDate);
+      endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+      filter.createdAt.$lt = endExclusive;
+    }
+  }
+
+  const sortableFields = ['createdAt', 'status', 'reference', 'sourceAmountMinor', 'payoutAmountMinor'];
+  const sortBy = req.query.sortBy === undefined ? 'createdAt' : req.query.sortBy;
+  const sortOrder = req.query.sortOrder === undefined ? 'desc' : req.query.sortOrder;
+  if (typeof sortBy !== 'string' || !sortableFields.includes(sortBy) || !['asc', 'desc'].includes(sortOrder)) {
+    throw new AppError('Invalid transfer sort option.');
+  }
+  const direction = sortOrder === 'asc' ? 1 : -1;
+  return { filter, sort: { [sortBy]: direction, _id: direction } };
+}
+
+function csvCell(value) {
+  let text = value === null || value === undefined ? '' : String(value);
+  if (/^[\s]*[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function amountForCsv(minorUnits) {
+  if (!Number.isSafeInteger(minorUnits)) return '';
+  const amount = BigInt(minorUnits);
+  return formatMinorUnits(amount);
+}
+
+function formatMinorUnits(amount) {
+  const whole = amount / 100n;
+  const fraction = String(amount % 100n).padStart(2, '0');
+  return `${whole}.${fraction}`;
+}
+
+function summaryCsvRow(label, { count, sentAmount, sentCurrency, payoutAmount, payoutCurrency } = {}) {
+  const cells = Array(17).fill('');
+  cells[0] = 'SUMMARY';
+  cells[1] = label;
+  if (count !== undefined) cells[2] = count;
+  if (sentAmount !== undefined) {
+    cells[10] = sentAmount;
+    cells[11] = sentCurrency;
+  }
+  if (payoutAmount !== undefined) {
+    cells[12] = payoutAmount;
+    cells[13] = payoutCurrency;
+  }
+  return `${cells.map(csvCell).join(',')}\r\n`;
+}
+
+async function* transferCsvRows(cursor) {
+  const sourceTotals = new Map();
+  const payoutTotals = new Map();
+  let count = 0;
+  yield '\uFEFFRecord type,Reference,Status,Created at,Approved at,Paid at,Sender,Sender phone,Recipient,Recipient phone,Sent amount,Sent currency,Payout amount,Payout currency,Exchange rate,Sender-side agent,Recipient-side agent\r\n';
+  for await (const row of cursor) {
+    count += 1;
+    sourceTotals.set(row.sourceCurrency, (sourceTotals.get(row.sourceCurrency) || 0n) + BigInt(row.sourceAmountMinor));
+    payoutTotals.set(row.payoutCurrency, (payoutTotals.get(row.payoutCurrency) || 0n) + BigInt(row.payoutAmountMinor));
+    yield [
+      'TRANSACTION',
+      row.reference,
+      row.status,
+      row.createdAt ? new Date(row.createdAt).toISOString() : '',
+      row.approvedAt ? new Date(row.approvedAt).toISOString() : '',
+      row.paidAt ? new Date(row.paidAt).toISOString() : '',
+      row.senderName,
+      row.senderPhone,
+      row.recipientName,
+      row.recipientPhone,
+      amountForCsv(row.sourceAmountMinor),
+      row.sourceCurrency,
+      amountForCsv(row.payoutAmountMinor),
+      row.payoutCurrency,
+      row.exchangeRate,
+      row.sourceAgent?.name,
+      row.assignedAgent?.name
+    ].map(csvCell).join(',') + '\r\n';
+  }
+  yield '\r\n';
+  yield summaryCsvRow('Total matching records', { count });
+  for (const currency of CURRENCIES) {
+    if (sourceTotals.has(currency)) yield summaryCsvRow(`Total sent (${currency})`, { sentAmount: formatMinorUnits(sourceTotals.get(currency)), sentCurrency: currency });
+  }
+  for (const currency of CURRENCIES) {
+    if (payoutTotals.has(currency)) yield summaryCsvRow(`Total payout (${currency})`, { payoutAmount: formatMinorUnits(payoutTotals.get(currency)), payoutCurrency: currency });
+  }
 }
 
 module.exports = (config) => ({
@@ -38,17 +189,18 @@ module.exports = (config) => ({
   if(!pricingOverrideRequested && b.pricingOverrideReason!==undefined) throw new AppError('A pricing override reason is only accepted when pricing is overridden.');
   const sourceAmountMinor=toMinorUnits(b.sourceAmount,b.sourceCurrency);
   const idempotencyKey=String(req.get('Idempotency-Key')||'').trim();
-  if(idempotencyKey.length>120) throw new AppError('Idempotency-Key must not exceed 120 characters.');
+  if(!idempotencyKey||idempotencyKey.length>120) throw new AppError('A unique Idempotency-Key (maximum 120 characters) is required.');
   let sourceAgentId=req.user.role==='AGENT'?req.user._id:undefined;
-  if(b.sourceAgentId&&isAdmin){if(!isValidObjectId(b.sourceAgentId))throw new AppError('Invalid sender-side agent ID.');const sourceAgent=await User.findOne({_id:b.sourceAgentId,role:'AGENT',status:'ACTIVE'});if(!sourceAgent)throw new AppError('The selected sender-side agent is not active.',404);sourceAgentId=sourceAgent._id;}
+  if(b.sourceAgentId&&isAdmin){if(!isValidObjectId(b.sourceAgentId))throw new AppError('Invalid sender-side agent ID.');sourceAgentId=String(b.sourceAgentId).toLowerCase();}
   const manualRate=b.exchangeRate!==undefined&&b.exchangeRate!==''?Number(b.exchangeRate):null;
   const manualPayoutMinor=isAdmin&&b.payoutAmount!==undefined&&b.payoutAmount!==''?toMinorUnits(b.payoutAmount,b.payoutCurrency):null;
   const idempotencyPayloadHash=crypto.createHash('sha256').update(JSON.stringify({senderName,senderPhone,recipientName,recipientPhone,sourceCurrency:b.sourceCurrency,sourceAmountMinor,payoutCurrency:b.payoutCurrency,manualRate,manualPayoutMinor,pricingOverrideReason,sourceAgentId:String(sourceAgentId||'')})).digest('hex');
   if(idempotencyKey){const prior=await Transfer.findOne({createdBy:req.user._id,idempotencyKey});if(prior){if(prior.idempotencyPayloadHash!==idempotencyPayloadHash)throw new AppError('This Idempotency-Key was already used with a different transfer payload.',409,'IDEMPOTENCY_CONFLICT');return res.status(200).json({success:true,data:prior,replayed:true});}}
+  if(b.sourceAgentId&&isAdmin){const sourceAgent=await User.findOne({_id:sourceAgentId,role:'AGENT',status:'ACTIVE'});if(!sourceAgent)throw new AppError('The selected sender-side agent is not active.',404);sourceAgentId=sourceAgent._id;}
   let rate;
   if(b.sourceCurrency===b.payoutCurrency) rate=1;
   else if(isAdmin&&manualRate!==null) rate=manualRate;
-  else { const activeRate=await ExchangeRate.findOne({baseCurrency:b.sourceCurrency,quoteCurrency:b.payoutCurrency,status:'ACTIVE',effectiveAt:{$lte:new Date()}}).sort({effectiveAt:-1,createdAt:-1}); if(!activeRate) throw new AppError('No active exchange rate is configured for this currency pair.',409); rate=activeRate.rate; }
+  else { const maxRateAgeHours = config.rateMaxAgeHours || 24; const activeRate=await ExchangeRate.findOne({baseCurrency:b.sourceCurrency,quoteCurrency:b.payoutCurrency,status:'ACTIVE',effectiveAt:{$lte:new Date(),$gte:new Date(Date.now()-maxRateAgeHours*60*60*1000)}}).sort({effectiveAt:-1,createdAt:-1}); if(!activeRate) throw new AppError('No current exchange rate is configured for this currency pair. Ask an administrator to publish a fresh rate.',409,'RATE_UNAVAILABLE'); rate=activeRate.rate; }
   if(!Number.isFinite(rate)||rate<0.000001||rate>1000000||(b.sourceCurrency===b.payoutCurrency&&(rate!==1||(manualRate!==null&&manualRate!==1)))) throw new AppError('A valid exchange rate is required; same-currency transfers must use 1.');
   const calculatedPayoutMinor=multiplyMinorByRate(sourceAmountMinor,rate);
   const payoutAmountMinor=manualPayoutMinor!==null?manualPayoutMinor:calculatedPayoutMinor;
@@ -65,8 +217,70 @@ module.exports = (config) => ({
    res.status(transfer.reference===reference?201:200).json({success:true,data:transfer,replayed:transfer.reference!==reference});
   } catch(error) { if(error.code===11000&&idempotencyKey){const existing=await Transfer.findOne({createdBy:req.user._id,idempotencyKey});if(existing){if(existing.idempotencyPayloadHash!==idempotencyPayloadHash)throw new AppError('This Idempotency-Key was already used with a different transfer payload.',409,'IDEMPOTENCY_CONFLICT');return res.status(200).json({success:true,data:existing,replayed:true});}} throw error; }
  }),
-  listTransfers: asyncHandler(async(req,res)=>{if(req.user.role==='ADMIN'&&!(Array.isArray(req.user.permissions)&&req.user.permissions.includes('TRANSFERS_READ')))throw new AppError('Your account does not have transfer-reading permission.',403);const filter={}; if(req.user.role==='AGENT') filter.$and=[{$or:[{assignedAgent:req.user._id},{sourceAgent:req.user._id}]}]; if(req.user.role==='CUSTOMER') filter.sender=req.user._id; if (req.query.status !== undefined) { if (typeof req.query.status !== 'string' || !TRANSFER_STATUSES.includes(req.query.status)) throw new AppError('Invalid transfer status filter.'); filter.status = req.query.status; }
- if (req.query.reference !== undefined) { if (typeof req.query.reference !== 'string' || req.query.reference.length > 40) throw new AppError('Invalid transfer reference filter.'); filter.reference = req.query.reference; } if(req.query.agentId!==undefined&&['SUPER_ADMIN','ADMIN'].includes(req.user.role)){if(!isValidObjectId(req.query.agentId))throw new AppError('Invalid agent ID filter.');(filter.$and ||= []).push({$or:[{assignedAgent:req.query.agentId},{sourceAgent:req.query.agentId}]});} if(req.query.q!==undefined){if(typeof req.query.q!=='string'||req.query.q.length>80)throw new AppError('Invalid transfer search query.');const q=req.query.q.trim().replace(/[.*+?^${}()|[\]\\]/g,'\\$&');if(q)(filter.$and ||= []).push({$or:['recipientName','recipientPhone','senderName','senderPhone','reference'].map(k=>({[k]:{$regex:q,$options:'i'}}))});} const paging=pagination(req.query,25,100); const [rows,total]=await Promise.all([Transfer.find(filter).populate('assignedAgent','name phone').populate('sourceAgent','name phone').sort({createdAt:-1,_id:-1}).skip(paging.skip).limit(paging.limit),Transfer.countDocuments(filter)]);res.json({success:true,data:rows,pagination:{page:paging.page,limit:paging.limit,total}});}),
+  listTransfers: asyncHandler(async (req, res) => {
+    requireTransferRead(req);
+    const { filter, sort } = buildTransferQuery(req);
+    const paging = pagination(req.query, 25, 100);
+    const [rows, total] = await Promise.all([
+      Transfer.find(filter).populate('assignedAgent', 'name phone').populate('sourceAgent', 'name phone').sort(sort).skip(paging.skip).limit(paging.limit),
+      Transfer.countDocuments(filter)
+    ]);
+    res.json({ success: true, data: rows, pagination: { page: paging.page, limit: paging.limit, total } });
+  }),
+  exportTransfersCsv: asyncHandler(async (req, res) => {
+    requireTransferRead(req);
+    const scope = req.query.scope === undefined ? 'all' : req.query.scope;
+    if (!['all', 'receipts'].includes(scope)) throw new AppError('Invalid transfer export scope.');
+    if (scope === 'receipts' && req.user.role !== 'CUSTOMER') throw new AppError('Receipt-only exports are available to customer accounts.', 403);
+    const { filter, sort } = buildTransferQuery(req, { receiptsOnly: scope === 'receipts' });
+    const cursor = Transfer.find(filter)
+      .select('reference status createdAt approvedAt paidAt senderName senderPhone recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency exchangeRate sourceAgent assignedAgent')
+      .populate('sourceAgent', 'name')
+      .populate('assignedAgent', 'name')
+      .sort(sort)
+      .lean()
+      .cursor();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename=Jomma-MT-transactions.csv');
+    res.setHeader('Cache-Control', 'private, no-store');
+    await pipeline(Readable.from(transferCsvRows(cursor)), res);
+  }),
+  exportReceiptArchive: asyncHandler(async (req, res) => {
+    requireTransferRead(req);
+    const { filter, sort } = buildTransferQuery(req, { receiptsOnly: true });
+    const total = await Transfer.countDocuments(filter);
+    if (!total) throw new AppError('No approved receipts match the selected filters.', 404, 'RECEIPTS_NOT_FOUND');
+    const cursor = Transfer.find(filter)
+      .select('reference status createdAt approvedAt paidAt senderName senderPhone recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency exchangeRate rateSource pricingOverrideReason recipientConfirmed payoutNote sourceAgent assignedAgent')
+      .populate('sourceAgent', 'name phone')
+      .populate('assignedAgent', 'name phone')
+      .sort(sort)
+      .lean()
+      .cursor();
+    const zip = new yazl.ZipFile();
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename=Jomma-MT-receipts.zip');
+    res.setHeader('Cache-Control', 'private, no-store');
+    const responseDone = pipeline(zip.outputStream, res);
+
+    try {
+      for await (const transfer of cursor) {
+        const pdf = buildReceiptPdf(transfer, config, { language: getReceiptLanguage(req) });
+        const receiptStream = Readable.from([pdf]);
+        const safeReference = String(transfer.reference).replace(/[^A-Za-z0-9._-]/g, '_');
+        zip.addReadStream(receiptStream, `${safeReference}.pdf`, { compress: false, size: pdf.length });
+        await Promise.race([finished(receiptStream), responseDone]);
+      }
+      zip.end();
+      await responseDone;
+    } catch (error) {
+      zip.outputStream.destroy(error);
+      await responseDone.catch(() => {});
+      throw error;
+    } finally {
+      await cursor.close();
+    }
+  }),
   getTransferSummary: asyncHandler(async(req,res)=>{
     if(req.user.role==='ADMIN'&&!(Array.isArray(req.user.permissions)&&req.user.permissions.includes('TRANSFERS_READ')))throw new AppError('Your account does not have transfer-reading permission.',403);
     const filter={};
@@ -89,13 +303,25 @@ module.exports = (config) => ({
     res.json({success:true,data:{total,byStatus,assignedByStatus}});
   }),
   getTransfer: asyncHandler(async(req,res)=>{if(!isValidObjectId(req.params.id))throw new AppError('Invalid transfer ID.');if(req.user.role==='ADMIN'&&!(Array.isArray(req.user.permissions)&&req.user.permissions.includes('TRANSFERS_READ')))throw new AppError('Your account does not have transfer-reading permission.',403);const row=await Transfer.findById(req.params.id).populate('assignedAgent','name phone').populate('sourceAgent','name phone');if(!row)throw new AppError('Transfer not found.',404);if(req.user.role==='AGENT'&&String(row.assignedAgent?._id)!==req.user.id&&String(row.sourceAgent?._id)!==req.user.id)throw new AppError('You cannot view this transfer.',403);if(req.user.role==='CUSTOMER'&&String(row.sender)!==req.user.id)throw new AppError('You cannot view this transfer.',403);res.json({success:true,data:row});}),
-  listMyReceipts: asyncHandler(async(req,res)=>{const paging=pagination(req.query,25,100);const filter={sender:req.user._id,status:{$nin:['PENDING_APPROVAL','REJECTED']}};if(req.query.q!==undefined){if(typeof req.query.q!=='string'||req.query.q.length>80)throw new AppError('Invalid receipt search query.');const q=req.query.q.trim().replace(/[.*+?^${}()|[\]\\]/g,'\\$&');if(q)(filter.$or=['reference','senderName','recipientName','recipientPhone'].map(field=>({[field]:{$regex:q,$options:'i'}})));}const [rows,total]=await Promise.all([Transfer.find(filter).select('reference status senderName recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency createdAt approvedAt paidAt').sort({createdAt:-1,_id:-1}).skip(paging.skip).limit(paging.limit),Transfer.countDocuments(filter)]);res.json({success:true,data:rows,pagination:{page:paging.page,limit:paging.limit,total}});}),
+  listMyReceipts: asyncHandler(async (req, res) => {
+    const paging = pagination(req.query, 25, 100);
+    const { filter, sort } = buildTransferQuery(req, { receiptsOnly: true });
+    const [rows, total] = await Promise.all([
+      Transfer.find(filter)
+        .select('reference status senderName recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency createdAt approvedAt paidAt')
+        .sort(sort)
+        .skip(paging.skip)
+        .limit(paging.limit),
+      Transfer.countDocuments(filter)
+    ]);
+    res.json({ success: true, data: rows, pagination: { page: paging.page, limit: paging.limit, total } });
+  }),
   downloadReceiptByReference: asyncHandler(async (req, res) => {
     if (typeof req.params.reference !== 'string' || req.params.reference.length > 40) throw new AppError('Invalid transfer reference.');
     if (req.user.role === 'ADMIN' && !(Array.isArray(req.user.permissions) && req.user.permissions.includes('TRANSFERS_READ'))) throw new AppError('Your account does not have transfer-reading permission.', 403);
     const row = await Transfer.findOne({ reference: req.params.reference.toUpperCase() }).populate('assignedAgent', 'name phone').populate('sourceAgent', 'name phone');
     if (!row) throw new AppError('Transfer not found.', 404);
-    if (['PENDING_APPROVAL', 'REJECTED'].includes(row.status)) throw new AppError('A receipt becomes available after approval.', 409);
+    if (!canIssueReceipt(row)) throw new AppError('A receipt becomes available after the transfer is approved.', 409);
     const allowed = ['SUPER_ADMIN', 'ADMIN'].includes(req.user.role) || String(row.sender || '') === req.user.id || String(row.sourceAgent?._id || '') === req.user.id || String(row.assignedAgent?._id || '') === req.user.id;
     if (!allowed) throw new AppError('You are not allowed to download this receipt.', 403);
     const pdf = buildReceiptPdf(row, config, { language: getReceiptLanguage(req) });
@@ -110,7 +336,7 @@ module.exports = (config) => ({
     if (req.user.role === 'ADMIN' && !(Array.isArray(req.user.permissions) && req.user.permissions.includes('TRANSFERS_READ'))) throw new AppError('Your account does not have transfer-reading permission.', 403);
     const row = await Transfer.findById(req.params.id).populate('assignedAgent', 'name phone').populate('sourceAgent', 'name phone');
     if (!row) throw new AppError('Transfer not found.', 404);
-    if (['PENDING_APPROVAL', 'REJECTED'].includes(row.status)) throw new AppError('A receipt becomes available after the transfer is approved.', 409);
+    if (!canIssueReceipt(row)) throw new AppError('A receipt becomes available after the transfer is approved.', 409);
     const allowed = ['SUPER_ADMIN', 'ADMIN'].includes(req.user.role) || String(row.sender || '') === req.user.id || String(row.sourceAgent?._id || '') === req.user.id || String(row.assignedAgent?._id || '') === req.user.id;
     if (!allowed) throw new AppError('You are not allowed to download this receipt.', 403);
     const pdf = buildReceiptPdf(row, config, { language: getReceiptLanguage(req) });
@@ -120,13 +346,13 @@ module.exports = (config) => ({
     res.setHeader('Content-Length', pdf.length);
     res.send(pdf);
   }),
-  approveTransfer: asyncHandler(async(req,res)=>{const row=await withTransaction(async s=>{const x=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL'},{$set:{status:'APPROVED',approvedBy:req.user._id,approvedAt:new Date()}},{new:true,session:s});if(!x)throw new AppError('Transfer is not awaiting approval.',409);await audit(req,'TRANSFER_APPROVED','Transfer',x.id,{status:'PENDING_APPROVAL'},{status:'APPROVED'},null,s);const notifyIds=[x.sender,x.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer approved',message:`Transfer ${x.reference} has been approved.`,type:'TRANSFER'})),{session:s});return x;});res.json({success:true,data:row});}),
-  rejectTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A rejection reason of 5–500 characters is required.');const row=await withTransaction(async session=>{const record=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL'},{$set:{status:'REJECTED',rejectedReason:reason}},{new:true,session});if(!record)throw new AppError('Only pending transfers can be rejected.',409);await audit(req,'TRANSFER_REJECTED','Transfer',record.id,{status:'PENDING_APPROVAL'},{status:'REJECTED'},reason,session);const notifyIds=[record.sender,record.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer rejected',message:`Transfer ${record.reference} was rejected. Reason: ${reason}`,type:'TRANSFER'})),{session});return record;});res.json({success:true,data:row});}),
+  approveTransfer: asyncHandler(async(req,res)=>{const row=await withTransaction(async s=>{const x=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL',createdBy:{$ne:req.user._id}},{$set:{status:'APPROVED',approvedBy:req.user._id,approvedAt:new Date()}},{new:true,session:s});if(!x)throw new AppError('Transfer is not awaiting approval or was created by this administrator.',409,'TRANSFER_APPROVAL_NOT_ALLOWED');await audit(req,'TRANSFER_APPROVED','Transfer',x.id,{status:'PENDING_APPROVAL'},{status:'APPROVED'},null,s);const notifyIds=[x.sender,x.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer approved',message:`Transfer ${x.reference} has been approved.`,type:'TRANSFER'})),{session:s});return x;});res.json({success:true,data:row});}),
+  rejectTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A rejection reason of 5–500 characters is required.');const row=await withTransaction(async session=>{const record=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL',createdBy:{$ne:req.user._id}},{$set:{status:'REJECTED',rejectedReason:reason}},{new:true,session});if(!record)throw new AppError('Transfer is not awaiting rejection or was created by this administrator.',409,'TRANSFER_REJECTION_NOT_ALLOWED');await audit(req,'TRANSFER_REJECTED','Transfer',record.id,{status:'PENDING_APPROVAL'},{status:'REJECTED'},reason,session);const notifyIds=[record.sender,record.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer rejected',message:`Transfer ${record.reference} was rejected. Reason: ${reason}`,type:'TRANSFER'})),{session});return record;});res.json({success:true,data:row});}),
   assignTransfer: asyncHandler(async(req,res)=>{const {agentId}=req.body;if(!isValidObjectId(agentId))throw new AppError('A valid agentId is required.');const row=await withTransaction(async s=>{const t=await Transfer.findById(req.params.id).session(s);if(!t||!['APPROVED','ASSIGNED'].includes(t.status))throw new AppError('Only approved or assigned transfers can be assigned or reassigned.',409);const agent=await User.findOne({_id:agentId,role:'AGENT',status:'ACTIVE'}).session(s);if(!agent)throw new AppError('An active agent account is required.',404);if(String(t.assignedAgent||'')===String(agentId))return t;const agentLock=await User.updateOne({_id:agentId,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session:s});if(agentLock.modifiedCount!==1)throw new AppError('The selected agent is no longer active.',409);
   if(t.assignedAgent){const oldAgentLock=await User.updateOne({_id:t.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session:s});if(oldAgentLock.modifiedCount!==1)throw new AppError('Previously assigned agent account could not be locked for reassignment.',409);const old=await Wallet.findOne({agent:t.assignedAgent,currency:t.payoutCurrency}).session(s);if(!old||old.reservedMinor<t.payoutAmountMinor||old.availableMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor)throw new AppError('Existing reservation is inconsistent or the released balance would exceed the supported limit; contact a super administrator.',409);old.reservedMinor-=t.payoutAmountMinor;old.availableMinor+=t.payoutAmountMinor;old.version++;await old.save({session:s});const tx=`REL-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:t.assignedAgent,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:t.assignedAgent,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id}], session: s });}
   const wallet=await Wallet.findOne({agent:agentId,currency:t.payoutCurrency}).session(s);if(!wallet||wallet.availableMinor<t.payoutAmountMinor)throw new AppError('Agent has insufficient available balance.',409,'INSUFFICIENT_FUNDS');if(wallet.reservedMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor)throw new AppError('The resulting reserved balance would exceed the supported limit.',409);wallet.availableMinor-=t.payoutAmountMinor;wallet.reservedMinor+=t.payoutAmountMinor;wallet.version++;await wallet.save({session:s});const tx=`RSV-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:agentId,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'TRANSFER_RESERVATION',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:agentId,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'TRANSFER_RESERVATION',reference:t.reference,createdBy:req.user._id}], session: s });const before={status:t.status,assignedAgent:t.assignedAgent};t.assignedAgent=agentId;t.status='ASSIGNED';t.assignedAt=new Date();await t.save({session:s});await Notification.create([{user:agentId,title:'New transfer assigned',message:`Transfer ${t.reference} has been assigned to you.`,type:'TRANSFER'}], { session: s });await audit(req,'TRANSFER_ASSIGNED','Transfer',t.id,before,{status:t.status,assignedAgent:agentId},null,s);return t;});res.json({success:true,data:row});}),
   acceptTransfer: asyncHandler(async(req,res)=>{const row=await withTransaction(async s=>{const agentLock=await User.updateOne({_id:req.user._id,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session:s});if(agentLock.modifiedCount!==1)throw new AppError('Agent account is no longer active.',409);const t=await Transfer.findOneAndUpdate({_id:req.params.id,assignedAgent:req.user._id,status:'ASSIGNED'},{$set:{status:'PROCESSING'}},{new:true,session:s});if(!t)throw new AppError('This transfer is not assigned to you or is no longer available.',409);await audit(req,'TRANSFER_ACCEPTED','Transfer',t.id,{status:'ASSIGNED'},{status:'PROCESSING'},null,s);return t;});res.json({success:true,data:row});}),
-  holdTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required to place a transfer on hold.');const row=await withTransaction(async session=>{const record=await Transfer.findOneAndUpdate({_id:req.params.id,status:{$in:['APPROVED','ASSIGNED','PROCESSING']}},{$set:{status:'ON_HOLD',holdReason:reason}},{new:true,session});if(!record)throw new AppError('Transfer cannot be put on hold.',409);await audit(req,'TRANSFER_ON_HOLD','Transfer',record.id,null,{status:'ON_HOLD'},reason,session);return record;});res.json({success:true,data:row});}),
-  releaseTransferHold: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required to release a transfer hold.');const row=await withTransaction(async s=>{const t=await Transfer.findOne({_id:req.params.id,status:'ON_HOLD'}).session(s);if(!t)throw new AppError('Transfer is not on hold.',409);t.status=t.assignedAgent?'ASSIGNED':'APPROVED';t.holdReason=undefined;await t.save({session:s});await audit(req,'TRANSFER_HOLD_RELEASED','Transfer',t.id,{status:'ON_HOLD'},{status:t.status},reason,s);return t;});res.json({success:true,data:row});}),
-  cancelTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A cancellation reason of 5–500 characters is required.');await withTransaction(async s=>{const t=await Transfer.findById(req.params.id).session(s);if(!t||!['PENDING_APPROVAL','APPROVED','ASSIGNED','ON_HOLD'].includes(t.status))throw new AppError('Transfer cannot be cancelled after processing or payout.',409);if(t.assignedAgent){const assignedAgentLock=await User.updateOne({_id:t.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session:s});if(assignedAgentLock.modifiedCount!==1)throw new AppError('Assigned agent account could not be locked for cancellation.',409);const w=await Wallet.findOne({agent:t.assignedAgent,currency:t.payoutCurrency}).session(s);if(!w||w.reservedMinor<t.payoutAmountMinor||w.availableMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor)throw new AppError('Reservation inconsistency or released balance limit detected.',409);w.reservedMinor-=t.payoutAmountMinor;w.availableMinor+=t.payoutAmountMinor;w.version++;await w.save({session:s});const tx=`CAN-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:t.assignedAgent,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:t.assignedAgent,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id}], session: s });}const before={status:t.status};t.status='CANCELLED';t.cancelledReason=reason;await t.save({session:s});await audit(req,'TRANSFER_CANCELLED','Transfer',t.id,before,{status:t.status},reason,s);});res.json({success:true,message:'Transfer cancelled; any wallet reservation was released.'});})
+  holdTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required to place a transfer on hold.');const row=await withTransaction(async session=>{const record=await Transfer.findOne({_id:req.params.id,status:{$in:['APPROVED','ASSIGNED','PROCESSING']}}).session(session);if(!record)throw new AppError('Transfer cannot be put on hold.',409);const previousStatus=record.status;record.statusBeforeHold=previousStatus;record.status='ON_HOLD';record.holdReason=reason;await record.save({session});await audit(req,'TRANSFER_ON_HOLD','Transfer',record.id,{status:previousStatus},{status:'ON_HOLD'},reason,session);return record;});res.json({success:true,data:row});}),
+  releaseTransferHold: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required to release a transfer hold.');const row=await withTransaction(async s=>{const t=await Transfer.findOne({_id:req.params.id,status:'ON_HOLD'}).session(s);if(!t)throw new AppError('Transfer is not on hold.',409);const previousStatus=t.statusBeforeHold||(t.assignedAgent?'PROCESSING':'APPROVED');t.status=previousStatus;t.statusBeforeHold=undefined;t.holdReason=undefined;await t.save({session:s});await audit(req,'TRANSFER_HOLD_RELEASED','Transfer',t.id,{status:'ON_HOLD'},{status:t.status},reason,s);return t;});res.json({success:true,data:row});}),
+  cancelTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A cancellation reason of 5–500 characters is required.');await withTransaction(async s=>{const t=await Transfer.findById(req.params.id).session(s);if(!t||!['PENDING_APPROVAL','APPROVED','ASSIGNED','ON_HOLD'].includes(t.status)||(t.status==='ON_HOLD'&&(t.statusBeforeHold==='PROCESSING'||(!t.statusBeforeHold&&t.assignedAgent))))throw new AppError('Transfer cannot be cancelled after processing or payout.',409);if(t.assignedAgent){const assignedAgentLock=await User.updateOne({_id:t.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session:s});if(assignedAgentLock.modifiedCount!==1)throw new AppError('Assigned agent account could not be locked for cancellation.',409);const w=await Wallet.findOne({agent:t.assignedAgent,currency:t.payoutCurrency}).session(s);if(!w||w.reservedMinor<t.payoutAmountMinor||w.availableMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor)throw new AppError('Reservation inconsistency or released balance limit detected.',409);w.reservedMinor-=t.payoutAmountMinor;w.availableMinor+=t.payoutAmountMinor;w.version++;await w.save({session:s});const tx=`CAN-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:t.assignedAgent,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:t.assignedAgent,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id}], session: s });}const before={status:t.status};t.status='CANCELLED';t.statusBeforeHold=undefined;t.cancelledReason=reason;await t.save({session:s});await audit(req,'TRANSFER_CANCELLED','Transfer',t.id,before,{status:t.status},reason,s);});res.json({success:true,message:'Transfer cancelled; any wallet reservation was released.'});})
 });

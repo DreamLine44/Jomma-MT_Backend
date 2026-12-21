@@ -4,7 +4,7 @@ const User = require('../models/User');
 const Wallet = require('../models/Wallet');
 const Transfer = require('../models/Transfer');
 const { ADMIN_PERMISSIONS, CURRENCIES, ROLES, USER_STATUSES } = require('../constants/domain');
-const { isValidEmail, isValidObjectId, pagination } = require('../validators/commonValidators');
+const { isValidEmail, isValidObjectId, isValidTemporaryPassword, pagination } = require('../validators/commonValidators');
 const AppError = require('../utils/AppError');
 const asyncHandler = require('../utils/asyncHandler');
 const audit = require('../services/auditService');
@@ -12,7 +12,7 @@ const {withTransaction} = require('../services/transactionService');
 
 module.exports = (config) => ({
   createUser: asyncHandler(async (req, res) => {
-    const { name, email, phone, role, permissions = [] } = req.body;
+    const { name, email, phone, role, permissions = [], password } = req.body;
     const allowed = req.user.role === 'SUPER_ADMIN'
       ? ['ADMIN', 'AGENT', 'CUSTOMER']
       : ['AGENT', 'CUSTOMER'];
@@ -22,8 +22,8 @@ module.exports = (config) => ({
 
     if (!cleanName || cleanName.length > 100 || !isValidEmail(cleanEmail) ||
       cleanPhone.length > 30 || (phone !== undefined && typeof phone !== 'string') ||
-      !allowed.includes(role)) {
-      throw new AppError('Provide a valid name, email, optional phone, and permitted role.');
+      !allowed.includes(role) || !isValidTemporaryPassword(password)) {
+      throw new AppError('Provide a valid name, email, optional phone, permitted role, and initial password (at least 7 characters including a letter, maximum 72 UTF-8 bytes).');
     }
     if (!Array.isArray(permissions)) throw new AppError('Permissions must be an array.');
     if (req.user.role !== 'SUPER_ADMIN' && permissions.length) {
@@ -37,9 +37,7 @@ module.exports = (config) => ({
       throw new AppError('Permissions can only be assigned to administrator accounts.');
     }
 
-    const invitationToken = crypto.randomBytes(32).toString('base64url');
-    const invitationExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    const passwordHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), config.bcryptRounds);
+    const passwordHash = await bcrypt.hash(password, config.bcryptRounds);
     const created = await withTransaction(async session => {
       const user = (await User.create([{
         name: cleanName,
@@ -49,20 +47,17 @@ module.exports = (config) => ({
         permissions,
         status: 'PENDING',
         passwordHash,
-        invitationTokenHash: crypto.createHash('sha256').update(invitationToken).digest('hex'),
-        invitationExpiresAt,
-        invitationAccepted: false
+        invitationAccepted: true
       }], { session }))[0];
       if (role === 'AGENT') {
         await Wallet.create(CURRENCIES.map(currency => ({ agent: user._id, currency })), { session });
       }
-      await audit(req, 'USER_INVITED', 'User', user.id, null, {
+      await audit(req, 'USER_CREATED', 'User', user.id, null, {
         name: user.name,
         email: user.email,
         role: user.role,
         permissions: user.permissions,
-        status: user.status,
-        invitationExpiresAt
+        status: user.status
       }, null, session);
       return user;
     });
@@ -76,11 +71,51 @@ module.exports = (config) => ({
         role: created.role,
         permissions: created.permissions,
         status: created.status,
-        createdAt: created.createdAt,
-        invitationToken,
-        invitationExpiresAt
+        createdAt: created.createdAt
       }
     });
+  }),
+  updatePendingUser: asyncHandler(async(req,res)=>{
+    if(!isValidObjectId(req.params.id))throw new AppError('Invalid user ID.');
+    const allowedFields=['name','email','phone','reason'];
+    if(!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!allowedFields.includes(key))) {
+      throw new AppError('Only the name, email, phone and reason can be changed for a pending member.');
+    }
+    const cleanName=typeof req.body.name==='string'?req.body.name.trim():'';
+    const cleanEmail=typeof req.body.email==='string'?req.body.email.trim().toLowerCase():'';
+    const cleanPhone=typeof req.body.phone==='string'?req.body.phone.trim():'';
+    const reason=typeof req.body.reason==='string'?req.body.reason.trim():'';
+    if(!cleanName||cleanName.length>100||!isValidEmail(cleanEmail)||
+      (req.body.phone!==undefined&&(typeof req.body.phone!=='string'||cleanPhone.length>30||!/^[+0-9() .-]*$/.test(cleanPhone)))||
+      reason.length<5||reason.length>500) {
+      throw new AppError('Provide a valid name, email, optional phone, and a reason of 5–500 characters.');
+    }
+    const result=await withTransaction(async session=>{
+      const member=await User.findById(req.params.id).select('+invitationAccepted +invitationTokenHash +invitationExpiresAt').session(session);
+      if(!member)throw new AppError('User not found.',404);
+      if(member.status!=='PENDING')throw new AppError('Only pending members can be edited here.',409,'MEMBER_NOT_PENDING');
+      if(member.role==='SUPER_ADMIN'||String(member._id)===req.user.id||(req.user.role==='ADMIN'&&member.role==='ADMIN')) {
+        throw new AppError('You cannot edit this account.',403);
+      }
+      const before={name:member.name,email:member.email,phone:member.phone||''};
+      const emailChanged=cleanEmail!==member.email;
+      const invitationNeedsResend=emailChanged&&member.invitationAccepted===false;
+      member.name=cleanName;
+      member.email=cleanEmail;
+      if(req.body.phone!==undefined)member.phone=cleanPhone||undefined;
+      if(invitationNeedsResend) {
+        member.invitationTokenHash=undefined;
+        member.invitationExpiresAt=undefined;
+      }
+      member.refreshTokenVersion++;
+      member.refreshTokenHash=undefined;
+      member.refreshTokenExpiresAt=undefined;
+      await member.save({session});
+      const after={name:member.name,email:member.email,phone:member.phone||'',invitationNeedsResend};
+      await audit(req,'USER_PENDING_DETAILS_UPDATED','User',member.id,before,after,reason,session);
+      return {id:member.id,...after,role:member.role,status:member.status};
+    });
+    res.json({success:true,data:result});
   }),
   resendInvitation: asyncHandler(async (req, res) => {
     const invitationToken = crypto.randomBytes(32).toString('base64url');
@@ -121,8 +156,9 @@ module.exports = (config) => ({
   const result=await withTransaction(async session=>{
    const user=await User.findById(req.params.id).select('+invitationAccepted').session(session);if(!user)throw new AppError('User not found.',404);
    if(user.role==='SUPER_ADMIN'||String(user._id)===req.user.id||(req.user.role==='ADMIN'&&user.role==='ADMIN'))throw new AppError('You cannot change this account.',403);
-   if(user.invitationAccepted===false&&status==='ACTIVE')throw new AppError('A pending member must accept their invitation before the account can be activated.',409,'INVITATION_ACCEPTANCE_REQUIRED');
-   if(user.status==='PENDING'&&status!=='DISABLED')throw new AppError('Pending invitations can only be cancelled or accepted by the member.',409,'INVITATION_ACCEPTANCE_REQUIRED');
+   if(status==='ACTIVE'&&((user.status==='PENDING'&&user.invitationAccepted!==true)||(user.status==='DISABLED'&&user.invitationAccepted===false)))throw new AppError('This member must complete the invitation before account approval.',409,'INVITATION_ACCEPTANCE_REQUIRED');
+   if(user.status==='DISABLED'&&user.invitationAccepted===false&&status!=='DISABLED')throw new AppError('Resend the invitation before changing this account status.',409,'INVITATION_ACCEPTANCE_REQUIRED');
+   if(user.status==='PENDING'&&!['ACTIVE','DISABLED'].includes(status))throw new AppError('Pending members can only be approved or disabled.',409,'INVALID_ACCOUNT_STATUS');
    if(user.role==='AGENT'&&status!=='ACTIVE'){
     const reserved=await Wallet.aggregate([{$match:{agent:user._id}},{$group:{_id:null,total:{$sum:'$reservedMinor'}}}]).session(session);
     const active=await Transfer.countDocuments({$or:[{assignedAgent:user._id,status:{$in:['ASSIGNED','PROCESSING','ON_HOLD']}},{sourceAgent:user._id,status:{$in:['PENDING_APPROVAL','APPROVED','ASSIGNED','PROCESSING','ON_HOLD']}}]}).session(session);
