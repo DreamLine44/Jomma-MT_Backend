@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+- Fixed Agent member creation: multi-document wallet initialization now uses Mongoose's `ordered: true` option inside MongoDB sessions.
+- Added a regression assertion that Agent wallet creation passes the active transaction session and ordered insertion mode.
+
 ## 1.7.0
 - Centralized all financial ledger posting behind balanced, single-currency validation using exact integer arithmetic.
 - Added a unique ledger transaction/account/currency index to prevent duplicate account lines.

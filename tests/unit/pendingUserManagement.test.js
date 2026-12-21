@@ -135,6 +135,42 @@ test('editing a pending member updates only contact details, revokes sessions an
   assert.equal(response.body.data.status, 'PENDING');
 });
 
+test('pending member edit reports a duplicate email precisely', async t => {
+  mockTransaction(t);
+  const member = {
+    _id: '507f191e810c19729de860ea',
+    id: '507f191e810c19729de860ea',
+    name: 'Old Name',
+    email: 'old@example.com',
+    role: 'AGENT',
+    status: 'PENDING',
+    invitationAccepted: false,
+    refreshTokenVersion: 1,
+    save: async () => {
+      const duplicate = new Error('duplicate key');
+      duplicate.code = 11000;
+      throw duplicate;
+    }
+  };
+  t.mock.method(User, 'findById', () => ({
+    select: () => ({ session: async () => member })
+  }));
+
+  const response = await request(appFor(
+    'patch',
+    '/users/:id',
+    userController({}).updatePendingUser
+  )).patch('/users/507f191e810c19729de860ea').send({
+    name: 'Updated Name',
+    email: 'existing@example.com',
+    phone: '',
+    reason: 'Corrected member email'
+  });
+
+  assert.equal(response.status, 409);
+  assert.equal(response.body.error.code, 'DUPLICATE_EMAIL');
+});
+
 test('pending member edit rejects attempts to change password or role', async t => {
   t.mock.method(User, 'findById', () => assert.fail('Invalid fields must be rejected before database access'));
   const response = await request(appFor(

@@ -8,6 +8,7 @@ const mongoose = require('mongoose');
 const request = require('supertest');
 const AuditLog = require('../../src/models/AuditLog');
 const User = require('../../src/models/User');
+const Wallet = require('../../src/models/Wallet');
 const authController = require('../../src/controllers/authController');
 const userController = require('../../src/controllers/userController');
 const errorHandler = require('../../src/middleware/errorHandler');
@@ -25,8 +26,9 @@ function mockTransaction(t) {
 
 test('admin-created members can sign in and change their password while awaiting approval', async t => {
   mockTransaction(t);
-  const password = 'short1!';
+  const password = 'short1!12345';
   const changedPassword = 'a-different-member-password';
+  let walletCreateOptions;
   const user = {
     _id: '507f1f77bcf86cd799439011',
     id: '507f1f77bcf86cd799439011',
@@ -57,7 +59,10 @@ test('admin-created members can sign in and change their password while awaiting
     for (const key of Object.keys(update.$unset || {})) delete user[key];
     return user;
   });
-  t.mock.method(require('../../src/models/Wallet'), 'create', async () => []);
+  t.mock.method(Wallet, 'create', async (_documents, options) => {
+    walletCreateOptions = options;
+    return [];
+  });
   t.mock.method(AuditLog, 'create', async () => []);
 
   const config = {
@@ -88,6 +93,8 @@ test('admin-created members can sign in and change their password while awaiting
     password
   });
   assert.equal(createdResponse.status, 201, JSON.stringify(createdResponse.body));
+  assert.equal(walletCreateOptions?.session !== undefined, true);
+  assert.equal(walletCreateOptions?.ordered, true);
   assert.equal(createdResponse.body.data.status, 'PENDING');
   assert.equal(createdResponse.body.data.invitationToken, undefined);
   assert.equal(created.invitationAccepted, true);
@@ -99,6 +106,13 @@ test('admin-created members can sign in and change their password while awaiting
   assert.equal(loginResponse.status, 200);
   assert.equal(loginResponse.body.data.user.status, 'PENDING');
   assert.equal(typeof loginResponse.body.data.accessToken, 'string');
+
+  const unchangedResponse = await request(app).post('/change-password').send({
+    currentPassword: password,
+    newPassword: password
+  });
+  assert.equal(unchangedResponse.status, 400);
+  assert.equal(unchangedResponse.body.error.code, 'PASSWORD_UNCHANGED');
 
   const changeResponse = await request(app).post('/change-password').send({
     currentPassword: password,

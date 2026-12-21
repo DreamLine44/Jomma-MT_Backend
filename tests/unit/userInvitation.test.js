@@ -60,6 +60,42 @@ test('creating a member requires an admin-provided initial password', async t =>
   assert.equal(shortUnicodePassword.status, 400);
 });
 
+test('member creation reports duplicate email and invalid phone precisely', async t => {
+  mockTransaction(t);
+  const actor = { id: '507f1f77bcf86cd799439011', _id: '507f1f77bcf86cd799439011', role: 'SUPER_ADMIN' };
+  t.mock.method(User, 'create', async () => {
+    const duplicate = new Error('duplicate key');
+    duplicate.code = 11000;
+    throw duplicate;
+  });
+
+  const duplicateResponse = await request(createApp(
+    userController({ bcryptRounds: 4 }).createUser,
+    '/users',
+    actor
+  )).post('/users').send({
+    name: 'Existing Member',
+    email: 'existing@example.com',
+    role: 'CUSTOMER',
+    password: 'temp1234'
+  });
+  assert.equal(duplicateResponse.status, 409);
+  assert.equal(duplicateResponse.body.error.code, 'DUPLICATE_EMAIL');
+
+  const phoneResponse = await request(createApp(
+    userController({ bcryptRounds: 4 }).createUser,
+    '/users',
+    actor
+  )).post('/users').send({
+    name: 'Phone Member',
+    email: 'phone@example.com',
+    phone: '+220 CALL ME',
+    role: 'AGENT',
+    password: 'temp1234'
+  });
+  assert.equal(phoneResponse.status, 400);
+});
+
 test('accepting an invitation sets the password but awaits administrator approval', async t => {
   mockTransaction(t);
   const token = 'a'.repeat(43);

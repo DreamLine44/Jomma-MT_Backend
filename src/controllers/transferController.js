@@ -125,7 +125,7 @@ function formatMinorUnits(amount) {
 }
 
 function summaryCsvRow(label, { count, sentAmount, sentCurrency, payoutAmount, payoutCurrency } = {}) {
-  const cells = Array(17).fill('');
+  const cells = Array(18).fill('');
   cells[0] = 'SUMMARY';
   cells[1] = label;
   if (count !== undefined) cells[2] = count;
@@ -144,7 +144,7 @@ async function* transferCsvRows(cursor) {
   const sourceTotals = new Map();
   const payoutTotals = new Map();
   let count = 0;
-  yield '\uFEFFRecord type,Reference,Status,Created at,Approved at,Paid at,Sender,Sender phone,Recipient,Recipient phone,Sent amount,Sent currency,Payout amount,Payout currency,Exchange rate,Sender-side agent,Recipient-side agent\r\n';
+  yield '\uFEFFRecord type,Reference,Status,Created at,Approved at,Paid at,Sender,Sender phone,Recipient,Recipient phone,Sent amount,Sent currency,Payout amount,Payout currency,Exchange rate,Sender-side agent,Recipient-side agent,Status reason\r\n';
   for await (const row of cursor) {
     count += 1;
     sourceTotals.set(row.sourceCurrency, (sourceTotals.get(row.sourceCurrency) || 0n) + BigInt(row.sourceAmountMinor));
@@ -166,7 +166,8 @@ async function* transferCsvRows(cursor) {
       row.payoutCurrency,
       row.exchangeRate,
       row.sourceAgent?.name,
-      row.assignedAgent?.name
+      row.assignedAgent?.name,
+      row.rejectedReason || row.cancelledReason || row.holdReason || ''
     ].map(csvCell).join(',') + '\r\n';
   }
   yield '\r\n';
@@ -244,14 +245,14 @@ module.exports = (config) => ({
     if (scope === 'receipts' && req.user.role !== 'CUSTOMER') throw new AppError('Receipt-only exports are available to customer accounts.', 403);
     const { filter, sort } = buildTransferQuery(req, { receiptsOnly: scope === 'receipts' });
     const cursor = Transfer.find(filter)
-      .select('reference status createdAt approvedAt paidAt senderName senderPhone recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency exchangeRate sourceAgent assignedAgent')
+      .select('reference status createdAt approvedAt paidAt senderName senderPhone recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency exchangeRate sourceAgent assignedAgent rejectedReason cancelledReason holdReason')
       .populate('sourceAgent', 'name')
       .populate('assignedAgent', 'name')
       .sort(sort)
       .lean()
       .cursor();
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename=Jomma-MT-transactions.csv');
+    res.setHeader('Content-Disposition', `attachment; filename=Jomma-MT-${scope === 'receipts' ? 'receipts' : 'transactions'}.csv`);
     res.setHeader('Cache-Control', 'private, no-store');
     await pipeline(Readable.from(transferCsvRows(cursor)), res);
   }),
@@ -261,7 +262,7 @@ module.exports = (config) => ({
     const total = await Transfer.countDocuments(filter);
     if (!total) throw new AppError('No approved receipts match the selected filters.', 404, 'RECEIPTS_NOT_FOUND');
     const cursor = Transfer.find(filter)
-      .select('reference status createdAt approvedAt paidAt senderName senderPhone recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency exchangeRate rateSource pricingOverrideReason recipientConfirmed payoutNote sourceAgent assignedAgent')
+      .select('reference status createdAt approvedAt paidAt assignedAt senderName senderPhone recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency exchangeRate rateSource pricingOverrideReason recipientConfirmed payoutNote rejectedReason cancelledReason holdReason sourceAgent assignedAgent')
       .populate('sourceAgent', 'name phone')
       .populate('assignedAgent', 'name phone')
       .sort(sort)

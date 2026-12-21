@@ -221,6 +221,9 @@ module.exports = (config) => ({
       if (!user || !(await user.verifyPassword(currentPassword))) {
         throw new AppError('Current password is incorrect.', 401, 'INVALID_CREDENTIALS');
       }
+      if (await bcrypt.compare(newPassword, user.passwordHash)) {
+        throw new AppError('New password must be different from your current password.', 400, 'PASSWORD_UNCHANGED');
+      }
       user.passwordHash = await bcrypt.hash(newPassword, config.bcryptRounds);
       user.refreshTokenHash = undefined;
       user.refreshTokenExpiresAt = undefined;

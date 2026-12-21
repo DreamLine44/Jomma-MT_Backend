@@ -73,6 +73,7 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
       'Pricing override reason': 'Motivo del cambio de precio',
       'Recipient details checked': 'Datos del destinatario verificados',
       'Payout note': 'Nota del desembolso',
+      'Status reason': 'Motivo del estado',
       'TRANSFER RECEIPT': 'RECIBO DE TRANSFERENCIA',
       'Business phone': 'Teléfono del negocio',
       'Business address': 'Dirección del negocio',
@@ -119,6 +120,15 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
     ['Recipient details checked', translateReceipt(transfer.recipientConfirmed ? 'Yes' : 'Not confirmed')],
     ['Payout note', transfer.payoutNote || translateReceipt('Not recorded')]
   ];
+  if (transfer.status === 'REJECTED' && transfer.rejectedReason) {
+    fields.push(['Status reason', transfer.rejectedReason]);
+  }
+  if (transfer.status === 'CANCELLED' && transfer.cancelledReason) {
+    fields.push(['Status reason', transfer.cancelledReason]);
+  }
+  if (transfer.status === 'ON_HOLD' && transfer.holdReason) {
+    fields.push(['Status reason', transfer.holdReason]);
+  }
 
   const pages = [];
   let commands = [];
@@ -129,7 +139,7 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
       pages.push(commands.join('\n'));
       commands = [];
       y = 790;
-      commands.push(`BT /F1 16 Tf 50 810 Td (JOMMA-MT - ${toPdfText(translateReceipt('TRANSFER RECEIPT'))}) Tj ET`);
+      commands.push(`BT /F1 16 Tf 50 810 Td (${toPdfText(String(config.businessName || 'JOMMA-MT').toUpperCase())} - ${toPdfText(translateReceipt('TRANSFER RECEIPT'))}) Tj ET`);
       commands.push(`BT /F1 8 Tf 50 794 Td (${toPdfText(translateReceipt('Reference'))}: ${toPdfText(transfer.reference)}) Tj ET`);
       y = 772;
     }
@@ -137,7 +147,7 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
     y -= fontSize >= 16 ? 26 : 15;
   };
 
-  addLine(String(config.businessName || 'JOMMA-MT').toUpperCase(), 20);
+  for (const line of wrapText(String(config.businessName || 'JOMMA-MT').toUpperCase(), 72)) addLine(line, 16);
   addLine(translateReceipt('TRANSFER RECEIPT'), 13);
   addLine(`${translateReceipt('Business phone')}: ${config.businessPhone || translateReceipt('Not provided')}`, 9);
   for (const line of wrapText(`${translateReceipt('Business address')}: ${config.businessAddress || translateReceipt('Not provided')}`, 88)) addLine(line, 9);

@@ -4,7 +4,7 @@ const User = require('../models/User');
 const Wallet = require('../models/Wallet');
 const Transfer = require('../models/Transfer');
 const { ADMIN_PERMISSIONS, CURRENCIES, ROLES, USER_STATUSES } = require('../constants/domain');
-const { isValidEmail, isValidObjectId, isValidTemporaryPassword, pagination } = require('../validators/commonValidators');
+const { isValidEmail, isValidObjectId, isValidTemporaryPassword, isValidPhone, pagination } = require('../validators/commonValidators');
 const AppError = require('../utils/AppError');
 const asyncHandler = require('../utils/asyncHandler');
 const audit = require('../services/auditService');
@@ -21,9 +21,9 @@ module.exports = (config) => ({
     const cleanPhone = typeof phone === 'string' ? phone.trim() : '';
 
     if (!cleanName || cleanName.length > 100 || !isValidEmail(cleanEmail) ||
-      cleanPhone.length > 30 || (phone !== undefined && typeof phone !== 'string') ||
+      (phone !== undefined && typeof phone !== 'string') || !isValidPhone(cleanPhone) ||
       !allowed.includes(role) || !isValidTemporaryPassword(password)) {
-      throw new AppError('Provide a valid name, email, optional phone, permitted role, and initial password (at least 7 characters including a letter, maximum 72 UTF-8 bytes).');
+      throw new AppError('Provide a valid name, email, phone using only numbers and + ( ) . - characters, permitted role, and initial password (at least 7 characters including a letter, maximum 72 UTF-8 bytes).');
     }
     if (!Array.isArray(permissions)) throw new AppError('Permissions must be an array.');
     if (req.user.role !== 'SUPER_ADMIN' && permissions.length) {
@@ -38,29 +38,47 @@ module.exports = (config) => ({
     }
 
     const passwordHash = await bcrypt.hash(password, config.bcryptRounds);
-    const created = await withTransaction(async session => {
-      const user = (await User.create([{
-        name: cleanName,
-        email: cleanEmail,
-        phone: cleanPhone || undefined,
+    let created;
+    try {
+      created = await withTransaction(async session => {
+        const user = (await User.create([{
+          name: cleanName,
+          email: cleanEmail,
+          phone: cleanPhone || undefined,
+          role,
+          permissions,
+          status: 'PENDING',
+          passwordHash,
+          invitationAccepted: true
+        }], { session }))[0];
+        if (role === 'AGENT') {
+          await Wallet.create(
+            CURRENCIES.map(currency => ({ agent: user._id, currency })),
+            { session, ordered: true }
+          );
+        }
+        await audit(req, 'USER_CREATED', 'User', user.id, null, {
+          name: user.name,
+          email: user.email,
+          role: user.role,
+          permissions: user.permissions,
+          status: user.status
+        }, null, session);
+        return user;
+      });
+    } catch (error) {
+      console.error(JSON.stringify({
+        event: 'member_creation_failed',
+        requestId: req.requestId,
         role,
-        permissions,
-        status: 'PENDING',
-        passwordHash,
-        invitationAccepted: true
-      }], { session }))[0];
-      if (role === 'AGENT') {
-        await Wallet.create(CURRENCIES.map(currency => ({ agent: user._id, currency })), { session });
+        errorName: error?.name || 'Error',
+        errorCode: typeof error?.code === 'string' || typeof error?.code === 'number' ? error.code : 'INTERNAL_ERROR'
+      }));
+      if (error?.code === 11000) {
+        throw new AppError('A member with this email address already exists.', 409, 'DUPLICATE_EMAIL');
       }
-      await audit(req, 'USER_CREATED', 'User', user.id, null, {
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        permissions: user.permissions,
-        status: user.status
-      }, null, session);
-      return user;
-    });
+      throw error;
+    }
 
     res.status(201).json({
       success: true,
@@ -86,35 +104,41 @@ module.exports = (config) => ({
     const cleanPhone=typeof req.body.phone==='string'?req.body.phone.trim():'';
     const reason=typeof req.body.reason==='string'?req.body.reason.trim():'';
     if(!cleanName||cleanName.length>100||!isValidEmail(cleanEmail)||
-      (req.body.phone!==undefined&&(typeof req.body.phone!=='string'||cleanPhone.length>30||!/^[+0-9() .-]*$/.test(cleanPhone)))||
+      (req.body.phone!==undefined&&!isValidPhone(cleanPhone))||
       reason.length<5||reason.length>500) {
       throw new AppError('Provide a valid name, email, optional phone, and a reason of 5–500 characters.');
     }
-    const result=await withTransaction(async session=>{
-      const member=await User.findById(req.params.id).select('+invitationAccepted +invitationTokenHash +invitationExpiresAt').session(session);
-      if(!member)throw new AppError('User not found.',404);
-      if(member.status!=='PENDING')throw new AppError('Only pending members can be edited here.',409,'MEMBER_NOT_PENDING');
-      if(member.role==='SUPER_ADMIN'||String(member._id)===req.user.id||(req.user.role==='ADMIN'&&member.role==='ADMIN')) {
-        throw new AppError('You cannot edit this account.',403);
-      }
-      const before={name:member.name,email:member.email,phone:member.phone||''};
-      const emailChanged=cleanEmail!==member.email;
-      const invitationNeedsResend=emailChanged&&member.invitationAccepted===false;
-      member.name=cleanName;
-      member.email=cleanEmail;
-      if(req.body.phone!==undefined)member.phone=cleanPhone||undefined;
-      if(invitationNeedsResend) {
-        member.invitationTokenHash=undefined;
-        member.invitationExpiresAt=undefined;
-      }
-      member.refreshTokenVersion++;
-      member.refreshTokenHash=undefined;
-      member.refreshTokenExpiresAt=undefined;
-      await member.save({session});
-      const after={name:member.name,email:member.email,phone:member.phone||'',invitationNeedsResend};
-      await audit(req,'USER_PENDING_DETAILS_UPDATED','User',member.id,before,after,reason,session);
-      return {id:member.id,...after,role:member.role,status:member.status};
-    });
+    let result;
+    try {
+      result=await withTransaction(async session=>{
+        const member=await User.findById(req.params.id).select('+invitationAccepted +invitationTokenHash +invitationExpiresAt').session(session);
+        if(!member)throw new AppError('User not found.',404);
+        if(member.status!=='PENDING')throw new AppError('Only pending members can be edited here.',409,'MEMBER_NOT_PENDING');
+        if(member.role==='SUPER_ADMIN'||String(member._id)===req.user.id||(req.user.role==='ADMIN'&&member.role==='ADMIN')) {
+          throw new AppError('You cannot edit this account.',403);
+        }
+        const before={name:member.name,email:member.email,phone:member.phone||''};
+        const emailChanged=cleanEmail!==member.email;
+        const invitationNeedsResend=emailChanged&&member.invitationAccepted===false;
+        member.name=cleanName;
+        member.email=cleanEmail;
+        if(req.body.phone!==undefined)member.phone=cleanPhone||undefined;
+        if(invitationNeedsResend) {
+          member.invitationTokenHash=undefined;
+          member.invitationExpiresAt=undefined;
+        }
+        member.refreshTokenVersion++;
+        member.refreshTokenHash=undefined;
+        member.refreshTokenExpiresAt=undefined;
+        await member.save({session});
+        const after={name:member.name,email:member.email,phone:member.phone||'',invitationNeedsResend};
+        await audit(req,'USER_PENDING_DETAILS_UPDATED','User',member.id,before,after,reason,session);
+        return {id:member.id,...after,role:member.role,status:member.status};
+      });
+    } catch(error) {
+      if(error?.code===11000)throw new AppError('A member with this email address already exists.',409,'DUPLICATE_EMAIL');
+      throw error;
+    }
     res.json({success:true,data:result});
   }),
   resendInvitation: asyncHandler(async (req, res) => {

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { isValidEmail, isValidObjectId, isValidPassword, isValidTemporaryPassword, pagination } = require('../../src/validators/commonValidators');
+const { isValidEmail, isValidObjectId, isValidPassword, isValidTemporaryPassword, isValidPhone, pagination } = require('../../src/validators/commonValidators');
 
 test('validates email addresses without accepting malformed values', () => {
   assert.equal(isValidEmail('person@example.com'), true);
@@ -12,6 +12,15 @@ test('validates email addresses without accepting malformed values', () => {
 test('normalizes pagination values and enforces maximum page size', () => {
   assert.deepEqual(pagination({ page: '3', limit: '500' }), { page: 3, limit: 100, skip: 200 });
   assert.deepEqual(pagination({ page: '-2', limit: '0' }), { page: 1, limit: 25, skip: 0 });
+});
+
+test('validates optional phone numbers without accepting unsupported characters', () => {
+  assert.equal(isValidPhone('+220 123-4567'), true);
+  assert.equal(isValidPhone('(220) 123.4567'), true);
+  assert.equal(isValidPhone(''), true);
+  assert.equal(isValidPhone('+220abc123'), false);
+  assert.equal(isValidPhone('1'.repeat(31)), false);
+  assert.equal(isValidPhone(null), false);
 });
 
 test('accepts only scalar 24-character hexadecimal MongoDB IDs', () => {

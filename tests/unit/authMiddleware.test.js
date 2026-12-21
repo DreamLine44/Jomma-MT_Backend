@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const jwt = require('jsonwebtoken');
 const User = require('../../src/models/User');
-const { authenticate } = require('../../src/middleware/auth');
+const { authenticate, allowRoles, requireApprovedAccount } = require('../../src/middleware/auth');
 
 const config = { accessSecret: 'test-secret-with-more-than-thirty-two-characters' };
 const token = jwt.sign(
@@ -39,4 +39,23 @@ test('maps an invalid JWT to an authentication error', async () => {
 
   assert.equal(nextError.statusCode, 401);
   assert.equal(nextError.code, 'INVALID_TOKEN');
+});
+
+test('business settings permission is enforced for Admin roles', () => {
+  let nextError;
+  allowRoles('SUPER_ADMIN', 'ADMIN')({
+    baseUrl: '/api/v1',
+    path: '/business-settings',
+    method: 'PUT',
+    user: { role: 'ADMIN', permissions: [] }
+  }, {}, (error) => { nextError = error; });
+  assert.equal(nextError.statusCode, 403);
+  assert.equal(nextError.code, 'PERMISSION_DENIED');
+});
+
+test('pending accounts cannot access business settings', () => {
+  let nextError;
+  requireApprovedAccount({ user: { status: 'PENDING' } }, {}, (error) => { nextError = error; });
+  assert.equal(nextError.statusCode, 403);
+  assert.equal(nextError.code, 'ACCOUNT_PENDING_APPROVAL');
 });

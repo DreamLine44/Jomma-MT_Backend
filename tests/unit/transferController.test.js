@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 const { Readable, Writable } = require('node:stream');
 const Transfer = require('../../src/models/Transfer');
+const BusinessSettings = require('../../src/models/BusinessSettings');
 const transferController = require('../../src/controllers/transferController');
 
 function mockTransaction(t) {
@@ -181,7 +182,7 @@ test('CSV export uses scoped, filtered, sorted records and protects spreadsheet 
 
   await controller.exportTransfersCsv({
     user: { role: 'CUSTOMER', _id: 'customer-id' },
-    query: { status: 'PAID', fromDate: '2026-01-01', toDate: '2026-01-31', sortBy: 'sourceAmountMinor', sortOrder: 'asc' }
+    query: { scope: 'receipts', status: 'PAID', fromDate: '2026-01-01', toDate: '2026-01-31', sortBy: 'sourceAmountMinor', sortOrder: 'asc' }
   }, response, error => { throw error; });
 
   assert.equal(filter.sender, 'customer-id');
@@ -190,6 +191,7 @@ test('CSV export uses scoped, filtered, sorted records and protects spreadsheet 
   assert.equal(filter.createdAt.$lt.toISOString(), '2026-02-01T00:00:00.000Z');
   assert.deepEqual(sort, { sourceAmountMinor: 1, _id: 1 });
   assert.match(headers['content-type'], /^text\/csv/);
+  assert.equal(headers['content-disposition'], 'attachment; filename=Jomma-MT-receipts.csv');
   assert.match(output, /TRF-TEST-1/);
   assert.match(output, /"'=1\+1"/);
   assert.match(output, /"12\.34","EUR","56\.78","GMD"/);
@@ -249,6 +251,13 @@ test('receipt archive contains approved participant receipts and is sent as a pr
   };
   t.mock.method(Transfer, 'countDocuments', async value => { filter = value; return 1; });
   t.mock.method(Transfer, 'find', () => query);
+  t.mock.method(BusinessSettings, 'findById', () => ({
+    lean: async () => ({
+      businessName: 'Jomma-MT',
+      businessAddress: 'Main Street',
+      businessPhone: '+220 0000000'
+    })
+  }));
   const chunks = [];
   const response = new Writable({
     write(chunk, encoding, callback) {
