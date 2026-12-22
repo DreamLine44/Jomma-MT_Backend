@@ -80,7 +80,6 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
       'Status reason': 'Motivo del estado',
       'TRANSFER RECEIPT': 'RECIBO DE TRANSFERENCIA',
       'Transfer overview': 'Resumen de la transferencia',
-      'Current status': 'Estado actual',
       'Transfer amounts': 'Importes de la transferencia',
       'Processing details': 'Detalles del proceso',
       'Business contact': 'Contacto del negocio',
