@@ -323,9 +323,9 @@ test('does not issue receipt by reference for a transfer cancelled before approv
 test('prevents a transfer creator from approving their own transfer', async t => {
   mockTransaction(t);
   let filter;
-  t.mock.method(Transfer, 'findOneAndUpdate', async query => {
+  t.mock.method(Transfer, 'findOne', query => {
     filter = query;
-    return null;
+    return { session: async () => null };
   });
   const controller = transferController({});
 
@@ -342,9 +342,9 @@ test('prevents a transfer creator from approving their own transfer', async t =>
 test('prevents a transfer creator from rejecting their own transfer', async t => {
   mockTransaction(t);
   let filter;
-  t.mock.method(Transfer, 'findOneAndUpdate', async query => {
+  t.mock.method(Transfer, 'findOne', query => {
     filter = query;
-    return null;
+    return { session: async () => null };
   });
   const controller = transferController({});
 

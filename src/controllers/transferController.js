@@ -360,11 +360,33 @@ module.exports = (config) => ({
   }),
   approveTransfer: asyncHandler(async(req,res)=>{
     const row=await withTransaction(async session=>{
-      const transfer=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL',createdBy:{$ne:req.user._id}},{$set:{status:'APPROVED',approvedBy:req.user._id,approvedAt:new Date()}},{new:true,session});
+      const transfer=await Transfer.findOne({
+        _id:req.params.id,
+        status:'PENDING_APPROVAL',
+        createdBy:{$ne:req.user._id}
+      }).session(session);
       if(!transfer)throw new AppError('Transfer is not awaiting approval or was created by this administrator.',409,'TRANSFER_APPROVAL_NOT_ALLOWED');
-      await audit(req,'TRANSFER_APPROVED','Transfer',transfer.id,{status:'PENDING_APPROVAL'},{status:'APPROVED'},null,session);
-      const notifyIds=[transfer.sender,transfer.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
-      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer approved',message:`Transfer ${transfer.reference} has been approved.`,type:'TRANSFER'})),{session,ordered:true});
+      if(!transfer.assignedAgent)throw new AppError('Assign an active payout agent before approving this transfer.',409,'TRANSFER_AGENT_REQUIRED');
+
+      const agentLock=await User.updateOne(
+        {_id:transfer.assignedAgent,role:'AGENT',status:'ACTIVE'},
+        {$inc:{financialActivityVersion:1}},
+        {session}
+      );
+      if(agentLock.modifiedCount!==1)throw new AppError('The assigned payout agent is no longer active.',409,'TRANSFER_AGENT_UNAVAILABLE');
+      const wallet=await Wallet.findOne({agent:transfer.assignedAgent,currency:transfer.payoutCurrency}).session(session);
+      if(!wallet||wallet.reservedMinor<transfer.payoutAmountMinor)throw new AppError('The assigned agent does not have the full transfer amount reserved. Assign the transfer to an agent with sufficient balance.',409,'INSUFFICIENT_FUNDS');
+
+      const previousStatus=transfer.status;
+      transfer.status='ASSIGNED';
+      transfer.approvedBy=req.user._id;
+      transfer.approvedAt=new Date();
+      await transfer.save({session});
+      await audit(req,'TRANSFER_APPROVED','Transfer',transfer.id,{status:previousStatus},{status:transfer.status,assignedAgent:transfer.assignedAgent},null,session);
+      const notifyIds=[transfer.assignedAgent,transfer.sender,transfer.sourceAgent]
+        .filter(Boolean).map(String)
+        .filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
+      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer approved',message:`Transfer ${transfer.reference} is approved and ready for agent confirmation.`,type:'TRANSFER'})),{session,ordered:true});
       return transfer;
     });
     res.json({success:true,data:row});
@@ -373,19 +395,101 @@ module.exports = (config) => ({
     const reason=String(req.body.reason||'').trim();
     if(reason.length<5||reason.length>500)throw new AppError('A rejection reason of 5–500 characters is required.');
     const row=await withTransaction(async session=>{
-      const record=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL',createdBy:{$ne:req.user._id}},{$set:{status:'REJECTED',rejectedReason:reason}},{new:true,session});
+      const record=await Transfer.findOne({_id:req.params.id,status:'PENDING_APPROVAL',createdBy:{$ne:req.user._id}}).session(session);
       if(!record)throw new AppError('Transfer is not awaiting rejection or was created by this administrator.',409,'TRANSFER_REJECTION_NOT_ALLOWED');
+      if(record.assignedAgent){
+        const agentLock=await User.updateOne({_id:record.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session});
+        if(agentLock.modifiedCount!==1)throw new AppError('Assigned agent account could not be locked to release its reservation.',409);
+        const wallet=await Wallet.findOne({agent:record.assignedAgent,currency:record.payoutCurrency}).session(session);
+        if(!wallet||wallet.reservedMinor<record.payoutAmountMinor||wallet.availableMinor>Number.MAX_SAFE_INTEGER-record.payoutAmountMinor){
+          throw new AppError('Reservation inconsistency or released balance limit detected; contact a super administrator.',409);
+        }
+        wallet.reservedMinor-=record.payoutAmountMinor;
+        wallet.availableMinor+=record.payoutAmountMinor;
+        wallet.version++;
+        await wallet.save({session});
+        const releaseId=`REJ-${record.reference}-${crypto.randomBytes(4).toString('hex')}`;
+        await postLedgerTransaction({lines:[
+          {transactionId:releaseId,account:'AGENT_WALLET_RESERVED',owner:record.assignedAgent,currency:record.payoutCurrency,debitMinor:record.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:record.reference,createdBy:req.user._id},
+          {transactionId:releaseId,account:'AGENT_WALLET_AVAILABLE',owner:record.assignedAgent,currency:record.payoutCurrency,creditMinor:record.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:record.reference,createdBy:req.user._id}
+        ],session});
+      }
+      record.status='REJECTED';
+      record.rejectedReason=reason;
+      await record.save({session});
       await audit(req,'TRANSFER_REJECTED','Transfer',record.id,{status:'PENDING_APPROVAL'},{status:'REJECTED'},reason,session);
-      const notifyIds=[record.sender,record.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
+      const notifyIds=[record.sender,record.sourceAgent,record.assignedAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
       if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer rejected',message:`Transfer ${record.reference} was rejected. Reason: ${reason}`,type:'TRANSFER'})),{session,ordered:true});
       return record;
     });
     res.json({success:true,data:row});
   }),
-  assignTransfer: asyncHandler(async(req,res)=>{const {agentId}=req.body;if(!isValidObjectId(agentId))throw new AppError('A valid agentId is required.');const row=await withTransaction(async s=>{const t=await Transfer.findById(req.params.id).session(s);if(!t||!['APPROVED','ASSIGNED'].includes(t.status))throw new AppError('Only approved or assigned transfers can be assigned or reassigned.',409);const agent=await User.findOne({_id:agentId,role:'AGENT',status:'ACTIVE'}).session(s);if(!agent)throw new AppError('An active agent account is required.',404);if(String(t.assignedAgent||'')===String(agentId))return t;const agentLock=await User.updateOne({_id:agentId,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session:s});if(agentLock.modifiedCount!==1)throw new AppError('The selected agent is no longer active.',409);
-  if(t.assignedAgent){const oldAgentLock=await User.updateOne({_id:t.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session:s});if(oldAgentLock.modifiedCount!==1)throw new AppError('Previously assigned agent account could not be locked for reassignment.',409);const old=await Wallet.findOne({agent:t.assignedAgent,currency:t.payoutCurrency}).session(s);if(!old||old.reservedMinor<t.payoutAmountMinor||old.availableMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor)throw new AppError('Existing reservation is inconsistent or the released balance would exceed the supported limit; contact a super administrator.',409);old.reservedMinor-=t.payoutAmountMinor;old.availableMinor+=t.payoutAmountMinor;old.version++;await old.save({session:s});const tx=`REL-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:t.assignedAgent,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:t.assignedAgent,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id}], session: s });}
-  const wallet=await Wallet.findOne({agent:agentId,currency:t.payoutCurrency}).session(s);if(!wallet||wallet.availableMinor<t.payoutAmountMinor)throw new AppError('Agent has insufficient available balance.',409,'INSUFFICIENT_FUNDS');if(wallet.reservedMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor)throw new AppError('The resulting reserved balance would exceed the supported limit.',409);wallet.availableMinor-=t.payoutAmountMinor;wallet.reservedMinor+=t.payoutAmountMinor;wallet.version++;await wallet.save({session:s});const tx=`RSV-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:agentId,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'TRANSFER_RESERVATION',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:agentId,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'TRANSFER_RESERVATION',reference:t.reference,createdBy:req.user._id}], session: s });const before={status:t.status,assignedAgent:t.assignedAgent};t.assignedAgent=agentId;t.status='ASSIGNED';t.assignedAt=new Date();await t.save({session:s});await Notification.create([{user:agentId,title:'New transfer assigned',message:`Transfer ${t.reference} has been assigned to you.`,type:'TRANSFER'}], { session: s });await audit(req,'TRANSFER_ASSIGNED','Transfer',t.id,before,{status:t.status,assignedAgent:agentId},null,s);return t;});res.json({success:true,data:row});}),
-  acceptTransfer: asyncHandler(async(req,res)=>{const row=await withTransaction(async s=>{const agentLock=await User.updateOne({_id:req.user._id,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session:s});if(agentLock.modifiedCount!==1)throw new AppError('Agent account is no longer active.',409);const t=await Transfer.findOneAndUpdate({_id:req.params.id,assignedAgent:req.user._id,status:'ASSIGNED'},{$set:{status:'PROCESSING'}},{new:true,session:s});if(!t)throw new AppError('This transfer is not assigned to you or is no longer available.',409);await audit(req,'TRANSFER_ACCEPTED','Transfer',t.id,{status:'ASSIGNED'},{status:'PROCESSING'},null,s);return t;});res.json({success:true,data:row});}),
+  assignTransfer: asyncHandler(async(req,res)=>{
+    const {agentId}=req.body;
+    if(!isValidObjectId(agentId))throw new AppError('A valid agentId is required.');
+    const row=await withTransaction(async session=>{
+      const transfer=await Transfer.findById(req.params.id).session(session);
+      if(!transfer||!['PENDING_APPROVAL','APPROVED','ASSIGNED'].includes(transfer.status)) {
+        throw new AppError('Only pending, approved or assigned transfers can be assigned or reassigned.',409);
+      }
+      const agent=await User.findOne({_id:agentId,role:'AGENT',status:'ACTIVE'}).session(session);
+      if(!agent)throw new AppError('An active agent account is required.',404);
+      if(String(transfer.assignedAgent||'')===String(agentId))return transfer;
+
+      const agentLock=await User.updateOne({_id:agentId,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session});
+      if(agentLock.modifiedCount!==1)throw new AppError('The selected agent is no longer active.',409);
+      if(transfer.assignedAgent){
+        const oldAgentLock=await User.updateOne({_id:transfer.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session});
+        if(oldAgentLock.modifiedCount!==1)throw new AppError('Previously assigned agent account could not be locked for reassignment.',409);
+        const oldWallet=await Wallet.findOne({agent:transfer.assignedAgent,currency:transfer.payoutCurrency}).session(session);
+        if(!oldWallet||oldWallet.reservedMinor<transfer.payoutAmountMinor||oldWallet.availableMinor>Number.MAX_SAFE_INTEGER-transfer.payoutAmountMinor){
+          throw new AppError('Existing reservation is inconsistent or the released balance would exceed the supported limit; contact a super administrator.',409);
+        }
+        oldWallet.reservedMinor-=transfer.payoutAmountMinor;
+        oldWallet.availableMinor+=transfer.payoutAmountMinor;
+        oldWallet.version++;
+        await oldWallet.save({session});
+        const releaseId=`REL-${transfer.reference}-${crypto.randomBytes(4).toString('hex')}`;
+        await postLedgerTransaction({lines:[
+          {transactionId:releaseId,account:'AGENT_WALLET_RESERVED',owner:transfer.assignedAgent,currency:transfer.payoutCurrency,debitMinor:transfer.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:transfer.reference,createdBy:req.user._id},
+          {transactionId:releaseId,account:'AGENT_WALLET_AVAILABLE',owner:transfer.assignedAgent,currency:transfer.payoutCurrency,creditMinor:transfer.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:transfer.reference,createdBy:req.user._id}
+        ],session});
+      }
+      const wallet=await Wallet.findOne({agent:agentId,currency:transfer.payoutCurrency}).session(session);
+      if(!wallet||wallet.availableMinor<transfer.payoutAmountMinor)throw new AppError('Agent has insufficient available balance for this transfer.',409,'INSUFFICIENT_FUNDS');
+      if(wallet.reservedMinor>Number.MAX_SAFE_INTEGER-transfer.payoutAmountMinor)throw new AppError('The resulting reserved balance would exceed the supported limit.',409);
+      wallet.availableMinor-=transfer.payoutAmountMinor;
+      wallet.reservedMinor+=transfer.payoutAmountMinor;
+      wallet.version++;
+      await wallet.save({session});
+      const reservationId=`RSV-${transfer.reference}-${crypto.randomBytes(4).toString('hex')}`;
+      await postLedgerTransaction({lines:[
+        {transactionId:reservationId,account:'AGENT_WALLET_AVAILABLE',owner:agentId,currency:transfer.payoutCurrency,debitMinor:transfer.payoutAmountMinor,entryType:'TRANSFER_RESERVATION',reference:transfer.reference,createdBy:req.user._id},
+        {transactionId:reservationId,account:'AGENT_WALLET_RESERVED',owner:agentId,currency:transfer.payoutCurrency,creditMinor:transfer.payoutAmountMinor,entryType:'TRANSFER_RESERVATION',reference:transfer.reference,createdBy:req.user._id}
+      ],session});
+      const before={status:transfer.status,assignedAgent:transfer.assignedAgent};
+      transfer.assignedAgent=agentId;
+      transfer.assignedAt=new Date();
+      if(transfer.status!=='PENDING_APPROVAL')transfer.status='ASSIGNED';
+      await transfer.save({session});
+      await Notification.create([{user:agentId,title:'New transfer assigned',message:`Transfer ${transfer.reference} has been assigned to you and is waiting for administrator approval.`,type:'TRANSFER'}],{session});
+      await audit(req,'TRANSFER_ASSIGNED','Transfer',transfer.id,before,{status:transfer.status,assignedAgent:agentId},null,session);
+      return transfer;
+    });
+    res.json({success:true,data:row});
+  }),
+  acceptTransfer: asyncHandler(async(req,res)=>{const row=await withTransaction(async s=>{
+    const agentLock=await User.updateOne({_id:req.user._id,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session:s});
+    if(agentLock.modifiedCount!==1)throw new AppError('Agent account is no longer active.',409);
+    const t=await Transfer.findOne({_id:req.params.id,assignedAgent:req.user._id,status:'ASSIGNED'}).session(s);
+    if(!t)throw new AppError('This transfer is not assigned to you or is no longer available.',409);
+    const wallet=await Wallet.findOne({agent:req.user._id,currency:t.payoutCurrency}).session(s);
+    if(!wallet||wallet.reservedMinor<t.payoutAmountMinor)throw new AppError('The full transfer amount is not reserved in your wallet. Contact an administrator before accepting this transfer.',409,'INSUFFICIENT_FUNDS');
+    t.status='PROCESSING';
+    await t.save({session:s});
+    await audit(req,'TRANSFER_ACCEPTED','Transfer',t.id,{status:'ASSIGNED'},{status:'PROCESSING'},null,s);
+    return t;
+  });res.json({success:true,data:row});}),
   holdTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required to place a transfer on hold.');const row=await withTransaction(async session=>{const record=await Transfer.findOne({_id:req.params.id,status:{$in:['APPROVED','ASSIGNED','PROCESSING']}}).session(session);if(!record)throw new AppError('Transfer cannot be put on hold.',409);const previousStatus=record.status;record.statusBeforeHold=previousStatus;record.status='ON_HOLD';record.holdReason=reason;await record.save({session});await audit(req,'TRANSFER_ON_HOLD','Transfer',record.id,{status:previousStatus},{status:'ON_HOLD'},reason,session);return record;});res.json({success:true,data:row});}),
   releaseTransferHold: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required to release a transfer hold.');const row=await withTransaction(async s=>{const t=await Transfer.findOne({_id:req.params.id,status:'ON_HOLD'}).session(s);if(!t)throw new AppError('Transfer is not on hold.',409);const previousStatus=t.statusBeforeHold||(t.assignedAgent?'PROCESSING':'APPROVED');t.status=previousStatus;t.statusBeforeHold=undefined;t.holdReason=undefined;await t.save({session:s});await audit(req,'TRANSFER_HOLD_RELEASED','Transfer',t.id,{status:'ON_HOLD'},{status:t.status},reason,s);return t;});res.json({success:true,data:row});}),
   cancelTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A cancellation reason of 5–500 characters is required.');await withTransaction(async s=>{const t=await Transfer.findById(req.params.id).session(s);if(!t||!['PENDING_APPROVAL','APPROVED','ASSIGNED','ON_HOLD'].includes(t.status)||(t.status==='ON_HOLD'&&(t.statusBeforeHold==='PROCESSING'||(!t.statusBeforeHold&&t.assignedAgent))))throw new AppError('Transfer cannot be cancelled after processing or payout.',409);if(t.assignedAgent){const assignedAgentLock=await User.updateOne({_id:t.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session:s});if(assignedAgentLock.modifiedCount!==1)throw new AppError('Assigned agent account could not be locked for cancellation.',409);const w=await Wallet.findOne({agent:t.assignedAgent,currency:t.payoutCurrency}).session(s);if(!w||w.reservedMinor<t.payoutAmountMinor||w.availableMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor)throw new AppError('Reservation inconsistency or released balance limit detected.',409);w.reservedMinor-=t.payoutAmountMinor;w.availableMinor+=t.payoutAmountMinor;w.version++;await w.save({session:s});const tx=`CAN-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:t.assignedAgent,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:t.assignedAgent,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id}], session: s });}const before={status:t.status};t.status='CANCELLED';t.statusBeforeHold=undefined;t.cancelledReason=reason;await t.save({session:s});await audit(req,'TRANSFER_CANCELLED','Transfer',t.id,before,{status:t.status},reason,s);});res.json({success:true,message:'Transfer cancelled; any wallet reservation was released.'});})
