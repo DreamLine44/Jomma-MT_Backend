@@ -71,6 +71,10 @@ module.exports = (config) => ({
     const data = await withTransaction(async session => {
       const agents = await User.find({ role: 'AGENT' })
         .select('name email phone status').sort({ name: 1 }).session(session);
+      if (['SUPER_ADMIN', 'ADMIN'].includes(req.user.role) &&
+        !agents.some(agent => String(agent._id) === String(req.user._id))) {
+        agents.push(req.user);
+      }
       const agentIds = agents.map(agent => agent._id);
       const existingWallets = await Wallet.find({ agent: { $in: agentIds } }).session(session);
       const existingPairs = new Set(existingWallets.map(wallet => `${wallet.agent}:${wallet.currency}`));
@@ -204,8 +208,12 @@ module.exports = (config) => ({
           }
         }
 
-        const agentLock = await User.updateOne({ _id: agentId, role: 'AGENT', status: 'ACTIVE' }, { $inc: { financialActivityVersion: 1 } }, { session });
-        if (agentLock.modifiedCount !== 1) throw new AppError('The selected agent is no longer active.', 409);
+        const isOwnAccount = String(agentId) === String(req.user._id);
+        const targetFilter = isOwnAccount
+          ? { _id: agentId, role: { $in: ['SUPER_ADMIN', 'ADMIN'] }, status: 'ACTIVE' }
+          : { _id: agentId, role: 'AGENT', status: 'ACTIVE' };
+        const agentLock = await User.updateOne(targetFilter, { $inc: { financialActivityVersion: 1 } }, { session });
+        if (agentLock.modifiedCount !== 1) throw new AppError(isOwnAccount ? 'Your active administrator account could not be found.' : 'The selected agent is no longer active.', 409);
         let wallet = await Wallet.findOne({ agent: agentId, currency }).session(session);
         if (!wallet) wallet = (await Wallet.create([{ agent: agentId, currency }], { session, ordered: true }))[0];
 

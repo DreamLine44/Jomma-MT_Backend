@@ -176,6 +176,7 @@ test('administrator credit adjustment creates a missing wallet and posts ledger 
 
 test('wallet summary repairs missing currency wallets for every agent', async t => {
   mockTransaction(t);
+  const actorId = '507f191e810c19729de860ea';
   const agent = {
     _id: '507f191e810c19729de860eb',
     id: '507f191e810c19729de860eb',
@@ -207,13 +208,14 @@ test('wallet summary repairs missing currency wallets for every agent', async t 
       sort: () => ({
         session: async () => walletFindCalls === 1
           ? []
-          : ['EUR', 'GBP', 'GMD'].map(currency => ({
-            agent: agent._id,
-            currency,
-            availableMinor: 0,
-            reservedMinor: 0,
-            paidOutMinor: 0
-          }))
+          : ['EUR', 'GBP', 'GMD'].flatMap(currency =>
+            [agent._id, actorId].map(owner => ({
+              agent: owner,
+              currency,
+              availableMinor: 0,
+              reservedMinor: 0,
+              paidOutMinor: 0
+            })))
       })
     };
   });
@@ -229,13 +231,63 @@ test('wallet summary repairs missing currency wallets for every agent', async t 
 
   let response;
   await walletController({}).getWalletSummary({
-    user: { _id: '507f191e810c19729de860ea', role: 'SUPER_ADMIN' }
+    user: { _id: actorId, id: actorId, name: 'Super Admin', email: 'super@example.com', role: 'SUPER_ADMIN', status: 'ACTIVE' }
   }, {
     json: body => { response = body; }
   }, error => { throw error; });
 
   assert.equal(response.success, true);
-  assert.deepEqual(createDocuments.map(row => row.currency), ['EUR', 'GBP', 'GMD']);
+  assert.deepEqual(createDocuments.map(row => row.currency), ['EUR', 'GBP', 'GMD', 'EUR', 'GBP', 'GMD']);
+  assert.equal(response.data.length, 2);
   assert.equal(response.data[0].wallets.length, 3);
-  assert.deepEqual(response.data[0].wallets.map(row => row.currency), ['EUR', 'GBP', 'GMD']);
+  assert.equal(response.data[1].wallets.length, 3);
+});
+
+test('administrators can adjust their own active account', async t => {
+  mockTransaction(t);
+  const actorId = '507f191e810c19729de860ea';
+  t.mock.method(User, 'updateOne', async (_filter, _update) => ({ modifiedCount: 1 }));
+  const wallet = {
+    agent: actorId,
+    currency: 'EUR',
+    availableMinor: 100,
+    reservedMinor: 0,
+    paidOutMinor: 0,
+    version: 0,
+    save: async () => {}
+  };
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  t.mock.method(WalletAdjustment, 'findOne', () => {
+    const query = {
+      session: async () => null,
+      then: (resolve, reject) => Promise.resolve(null).then(resolve, reject)
+    };
+    return query;
+  });
+  t.mock.method(WalletAdjustment, 'create', async () => [{
+    id: '507f191e810c19729de860f1',
+    reference: 'ADJ-OWN',
+    agent: actorId,
+    currency: 'EUR',
+    amountMinor: 1000,
+    direction: 'CREDIT'
+  }]);
+  t.mock.method(LedgerEntry, 'create', async () => []);
+  t.mock.method(AuditLog, 'create', async () => []);
+
+  let response;
+  await walletController({}).createWalletAdjustment({
+    params: { agentId: actorId },
+    body: { currency: 'EUR', amount: 10, direction: 'CREDIT', reason: 'Testing my own wallet adjustment' },
+    user: { _id: actorId, id: actorId, role: 'SUPER_ADMIN' },
+    ip: '127.0.0.1',
+    get: () => 'own-adjustment-key'
+  }, {
+    status: code => ({ json: body => { response = { ...body, statusCode: code }; } }),
+    json: body => { response = body; }
+  }, error => { throw error; });
+
+  assert.equal(response.success, true);
+  assert.equal(wallet.availableMinor, 1100);
+  assert.equal(wallet.version, 1);
 });
