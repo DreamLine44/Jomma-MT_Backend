@@ -30,27 +30,31 @@ module.exports = (config) => ({
       if(!transfer)throw new AppError('Transfer not found or not assigned to you.',404);
       if(!recipientDetailsMatch(req.body.recipientName,req.body.recipientPhone,transfer))throw new AppError('The entered recipient details do not match this transfer. Payout was not recorded.',409,'RECIPIENT_MISMATCH');
       if(transfer.status==='PAID'&&transfer.payoutIdempotencyKey===idempotencyKey)return transfer;
-      if(!['ASSIGNED','PROCESSING'].includes(transfer.status))throw new AppError('Transfer is not eligible for payout.',409);
-      const wallet=await Wallet.findOne({agent:req.user._id,currency:transfer.payoutCurrency}).session(session);
-      if(!wallet||wallet.reservedMinor<transfer.payoutAmountMinor||wallet.paidOutMinor>Number.MAX_SAFE_INTEGER-transfer.payoutAmountMinor)throw new AppError('Reserved wallet balance is insufficient or the paid-out total would exceed the supported limit.',409);
+      if(transfer.status!=='PROCESSING')throw new AppError('Confirm the assigned transfer before recording its payout.',409);
       const previous=transfer.status;
-      wallet.reservedMinor-=transfer.payoutAmountMinor;
-      wallet.paidOutMinor+=transfer.payoutAmountMinor;
-      wallet.version++;
-      await wallet.save({session});
+      if(!transfer.fundsCommittedAt){
+        const wallet=await Wallet.findOne({agent:req.user._id,currency:transfer.payoutCurrency}).session(session);
+        if(!wallet||wallet.reservedMinor<transfer.payoutAmountMinor||wallet.paidOutMinor>Number.MAX_SAFE_INTEGER-transfer.payoutAmountMinor||wallet.version>=Number.MAX_SAFE_INTEGER)throw new AppError('Reserved wallet balance is insufficient or the paid-out total or wallet version would exceed the supported limit.',409);
+        wallet.reservedMinor-=transfer.payoutAmountMinor;
+        wallet.paidOutMinor+=transfer.payoutAmountMinor;
+        wallet.version++;
+        await wallet.save({session});
+      }
       transfer.status='PAID';
       transfer.paidAt=new Date();
       transfer.recipientConfirmed=true;
       transfer.payoutNote=payoutNote;
       transfer.payoutIdempotencyKey=idempotencyKey;
       await transfer.save({session});
-      const transactionId=`PAY-${transfer.reference}`;
-      await postLedgerTransaction({ lines: [
-        {transactionId,account:'AGENT_WALLET_RESERVED',owner:req.user._id,currency:transfer.payoutCurrency,debitMinor:transfer.payoutAmountMinor,entryType:'CUSTOMER_PAYOUT',reference:transfer.reference,createdBy:req.user._id,note:payoutNote},
-        {transactionId,account:'AGENT_WALLET_PAID_OUT',owner:req.user._id,currency:transfer.payoutCurrency,creditMinor:transfer.payoutAmountMinor,entryType:'CUSTOMER_PAYOUT',reference:transfer.reference,createdBy:req.user._id,note:payoutNote}
-      ], session });
+      if(!transfer.fundsCommittedAt){
+        const transactionId=`PAY-${transfer.reference}`;
+        await postLedgerTransaction({ lines: [
+          {transactionId,account:'AGENT_WALLET_RESERVED',owner:req.user._id,currency:transfer.payoutCurrency,debitMinor:transfer.payoutAmountMinor,entryType:'CUSTOMER_PAYOUT',reference:transfer.reference,createdBy:req.user._id,note:payoutNote},
+          {transactionId,account:'AGENT_WALLET_PAID_OUT',owner:req.user._id,currency:transfer.payoutCurrency,creditMinor:transfer.payoutAmountMinor,entryType:'CUSTOMER_PAYOUT',reference:transfer.reference,createdBy:req.user._id,note:payoutNote}
+        ], session });
+      }
       await audit(req,'TRANSFER_PAID','Transfer',transfer.id,{status:previous},{status:'PAID',paidAt:transfer.paidAt,recipientConfirmed:true},payoutNote,session);
-      const notifyIds=[transfer.sender,transfer.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
+      const notifyIds=[transfer.sender,transfer.sourceAgent,transfer.createdBy].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
       if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer paid',message:`Transfer ${transfer.reference} has been marked as paid.`,type:'TRANSFER'})),{session,ordered:true});
       return transfer;
     });

@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const jwt = require('jsonwebtoken');
 const User = require('../../src/models/User');
+const AuthSession = require('../../src/models/AuthSession');
 const { authenticate, allowRoles, requireApprovedAccount } = require('../../src/middleware/auth');
 
 const config = { accessSecret: 'test-secret-with-more-than-thirty-two-characters' };
@@ -35,6 +36,33 @@ test('maps an invalid JWT to an authentication error', async () => {
 
   await authenticate(config)(requestWithToken('not-a-valid-token'), {}, (error) => {
     nextError = error;
+  });
+
+  test('session access tokens require both account generation and session version', async t => {
+    const user = {
+      _id: '507f1f77bcf86cd799439011',
+      status: 'ACTIVE',
+      refreshTokenVersion: 5
+    };
+    t.mock.method(User, 'findById', async () => user);
+    t.mock.method(AuthSession, 'findOne', async () => ({
+      _id: '507f191e810c19729de860ea'
+    }));
+    t.mock.method(AuthSession, 'updateOne', async () => ({ modifiedCount: 1 }));
+    const sessionToken = jwt.sign({
+      sub: user._id,
+      ver: 2,
+      gen: 5,
+      sid: '507f191e810c19729de860ea'
+    }, config.accessSecret, { algorithm: 'HS256', expiresIn: '1m' });
+    let nextCalled = false;
+
+    await authenticate(config)(requestWithToken(sessionToken), {}, (error) => {
+      assert.equal(error, undefined);
+      nextCalled = true;
+    });
+
+    assert.equal(nextCalled, true);
   });
 
   assert.equal(nextError.statusCode, 401);

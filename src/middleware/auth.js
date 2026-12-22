@@ -2,6 +2,7 @@
 
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const AuthSession = require('../models/AuthSession');
 const AppError = require('../utils/AppError');
 
 function authenticate(config) {
@@ -24,6 +25,7 @@ function authenticate(config) {
       } catch {
         throw new AppError('Invalid or expired access token.', 401, 'INVALID_TOKEN');
       }
+      req.jwtPayload = payload;
 
       if (!payload || typeof payload !== 'object' || typeof payload.sub !== 'string' || !Number.isSafeInteger(payload.ver)) {
         throw new AppError('Invalid or expired access token.', 401, 'INVALID_TOKEN');
@@ -39,16 +41,34 @@ function authenticate(config) {
         throw error;
       }
 
-      if (
-        !user ||
-        !['ACTIVE', 'PENDING'].includes(user.status) ||
-        payload.ver !== user.refreshTokenVersion
-      ) {
+      if (!user || !['ACTIVE', 'PENDING'].includes(user.status)) {
         throw new AppError(
           'Account is unavailable or this session has been revoked.',
           401,
           'SESSION_REVOKED'
         );
+      }
+      if (payload.sid) {
+        if (!/^[a-fA-F0-9]{24}$/.test(payload.sid) || !Number.isSafeInteger(payload.gen)) {
+          throw new AppError('Invalid or expired access token.', 401, 'INVALID_TOKEN');
+        }
+        if (payload.gen !== user.refreshTokenVersion) {
+          throw new AppError('Account is unavailable or this session has been revoked.', 401, 'SESSION_REVOKED');
+        }
+        const authSession = await AuthSession.findOne({
+          _id: payload.sid,
+          user: user._id,
+          refreshTokenVersion: payload.ver,
+          userVersion: payload.gen,
+          revokedAt: { $exists: false },
+          expiresAt: { $gt: new Date() }
+        });
+        if (!authSession) {
+          throw new AppError('Account is unavailable or this session has been revoked.', 401, 'SESSION_REVOKED');
+        }
+        await AuthSession.updateOne({ _id: authSession._id }, { $set: { lastUsedAt: new Date() } });
+      } else if (payload.ver !== user.refreshTokenVersion) {
+        throw new AppError('Account is unavailable or this session has been revoked.', 401, 'SESSION_REVOKED');
       }
 
       req.user = user;

@@ -23,7 +23,9 @@ function createApp(config) {
   const app = express();
   let healthPing = null;
   app.disable('x-powered-by');
-  app.set('trust proxy', config.nodeEnv === 'production' ? 1 : false);
+  app.set('trust proxy', Number.isSafeInteger(config.trustProxyHops)
+    ? config.trustProxyHops
+    : (config.nodeEnv === 'production' ? 1 : false));
 
   app.use((req, res, next) => {
     const requestedId = String(req.get('X-Request-Id') || '').trim();
@@ -60,6 +62,7 @@ function createApp(config) {
   app.use('/api', createRateLimiter(config, 'api', { windowMs: rateLimitWindowMs, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
   app.use('/api/v1/auth/register', createRateLimiter(config, 'register', { windowMs: rateLimitWindowMs, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));
   app.use('/api/v1/auth/login', createRateLimiter(config, 'login', { windowMs: rateLimitWindowMs, limit: config.loginRateLimit, standardHeaders: 'draft-7', legacyHeaders: false }));
+  app.use('/api/v1/auth/two-factor/verify', createRateLimiter(config, 'two-factor-verify', { windowMs: rateLimitWindowMs, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }));
   app.use('/api/v1/auth/refresh', createRateLimiter(config, 'refresh', { windowMs: rateLimitWindowMs, limit: 30, standardHeaders: 'draft-7', legacyHeaders: false }));
   app.use('/api/v1/auth/invitations/accept', createRateLimiter(config, 'invitation-accept', { windowMs: rateLimitWindowMs, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));
   app.use('/api/v1/auth/password-reset/request', createRateLimiter(config, 'password-reset-request', { windowMs: rateLimitWindowMs, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));

@@ -115,7 +115,7 @@ function walletStatementEvents(filter) {
         changeMinor: {
           $subtract: [
             { $add: ['$availableCreditMinor', '$reservedCreditMinor'] },
-            { $add: ['$availableDebitMinor', '$reservedDebitMinor', '$paidOutCreditMinor'] }
+            { $add: ['$availableDebitMinor', '$reservedDebitMinor'] }
           ]
         }
       }
@@ -137,7 +137,7 @@ async function* walletStatementCsvRows(cursor, { currency, openingBalanceMinor, 
     'SUMMARY', 'Wallet adjustments (net)', '', '', formatMinorUnits(totals.adjustmentNetMinor), currency, '', '', ''
   ].map(csvCell).join(',') + '\r\n';
   yield [
-    'SUMMARY', 'Agent payouts', '', '', formatMinorUnits(totals.paidOutMinor), currency, '', '', ''
+    'SUMMARY', 'Agent payouts and accepted transfers', '', '', formatMinorUnits(totals.paidOutMinor), currency, '', '', ''
   ].map(csvCell).join(',') + '\r\n';
   yield [
     'SUMMARY', 'Closing balance', '', '', formatMinorUnits(closing), currency, '', '', ''
@@ -161,6 +161,9 @@ async function* walletStatementCsvRows(cursor, { currency, openingBalanceMinor, 
       amount = Math.abs(adjustment);
     } else if (type === 'CUSTOMER_PAYOUT') {
       activity = 'Agent payout';
+      amount = event.paidOutCreditMinor;
+    } else if (type === 'TRANSFER_ACCEPTANCE') {
+      activity = 'Transfer accepted; payout balance committed';
       amount = event.paidOutCreditMinor;
     } else if (type === 'TRANSFER_RESERVATION') {
       activity = 'Transfer funds reserved';
@@ -296,7 +299,7 @@ module.exports = (config) => ({
               $sum: { $cond: [{ $eq: ['$_id.entryType', 'WALLET_ADJUSTMENT'] }, '$changeMinor', 0] }
             },
             paidOutMinor: {
-              $sum: { $cond: [{ $eq: ['$_id.entryType', 'CUSTOMER_PAYOUT'] }, '$paidOutCreditMinor', 0] }
+              $sum: { $cond: [{ $in: ['$_id.entryType', ['CUSTOMER_PAYOUT', 'TRANSFER_ACCEPTANCE']] }, '$paidOutCreditMinor', 0] }
             }
           }
         }

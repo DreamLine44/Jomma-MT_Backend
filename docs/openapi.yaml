@@ -29,7 +29,7 @@ components:
         phone: { type: string, maxLength: 30 }
         role: { type: string, enum: [ADMIN, AGENT, CUSTOMER] }
         permissions: { type: array, items: { type: string } }
-        password: { type: string, minLength: 7, description: Initial password must include a letter; maximum 72 UTF-8 bytes }
+        password: { type: string, minLength: 12, description: Initial password must include a letter; maximum 72 UTF-8 bytes }
     PendingMemberUpdate:
       type: object
       required: [name, email, reason]
@@ -65,6 +65,7 @@ components:
         payoutAmount: { type: number, exclusiveMinimum: 0, description: Optional Admin override; requires TRANSFERS_OVERRIDE_PRICING }
         pricingOverrideReason: { type: string, minLength: 5, maxLength: 500, description: Mandatory when overriding rate or payout amount }
         sourceAgentId: { type: string, description: Optional sender-side agent ID for Admin-created transfers }
+        recipientAgentId: { type: string, description: Required for Admin-created transfers; selects the active payout agent whose wallet is reserved atomically }
     FundingCreate:
       type: object
       required: [agentId, currency, amount]
@@ -125,6 +126,53 @@ paths:
       responses:
         '200': { description: Authenticated }
         '401': { description: Invalid credentials }
+  /auth/two-factor/verify:
+    post:
+      security: []
+      summary: Verify a TOTP code against a login challenge
+      responses:
+        '200': { description: Two-factor login completed }
+        '401': { description: Challenge or code invalid }
+  /auth/two-factor/setup:
+    post:
+      summary: Generate a TOTP setup secret for the authenticated account
+      responses:
+        '200': { description: Setup secret and otpauth URI returned }
+  /auth/two-factor/status:
+    get:
+      summary: Return whether TOTP is enabled for the authenticated account
+      responses:
+        '200': { description: Two-factor status returned }
+  /auth/two-factor/enable:
+    post:
+      summary: Enable TOTP after verifying a setup code
+      responses:
+        '200': { description: Two-factor authentication enabled }
+        '400': { description: Invalid TOTP code }
+  /auth/two-factor/disable:
+    post:
+      summary: Disable TOTP after verification
+      responses:
+        '200': { description: Two-factor authentication disabled }
+        '400': { description: Invalid TOTP code }
+  /auth/sessions:
+    get:
+      summary: List active refresh-token sessions
+      responses:
+        '200': { description: Active sessions returned }
+  /auth/sessions/revoke-all:
+    post:
+      summary: Revoke every refresh-token session
+      responses:
+        '200': { description: Sessions revoked }
+  /auth/sessions/{id}:
+    delete:
+      summary: Revoke one refresh-token session
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Session revoked }
+        '404': { description: Session not found }
   /auth/refresh:
     post:
       security: []
@@ -298,7 +346,7 @@ paths:
         '200': { description: Funding disputed }
   /transfers:
     post:
-      summary: Create a transfer request (customer, admin or sender-side agent); Admin creation requires TRANSFERS_CREATE and price overrides separately require TRANSFERS_OVERRIDE_PRICING plus a reason
+      summary: Create a transfer request; Admin creation requires TRANSFERS_CREATE and TRANSFERS_ASSIGN plus an active payout agent, while price overrides separately require TRANSFERS_OVERRIDE_PRICING plus a reason
       parameters:
         - in: header
           name: Idempotency-Key
@@ -310,7 +358,7 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/TransferCreate' }
       responses:
-        '201': { description: Transfer created pending approval }
+        '201': { description: Admin-created transfer is assigned and reserved; customer/agent requests await Admin assignment }
     get:
       summary: List transfers visible to the authenticated role
       parameters:
@@ -319,7 +367,7 @@ paths:
           schema: { type: string, maxLength: 80 }
         - in: query
           name: status
-          schema: { type: string, enum: [PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
+          schema: { type: string, enum: [AWAITING_APPROVAL, CONFIRMED, COMPLETED, CLOSED, ALL, PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
         - in: query
           name: fromDate
           schema: { type: string, format: date }
@@ -347,7 +395,7 @@ paths:
           schema: { type: string, maxLength: 80 }
         - in: query
           name: status
-          schema: { type: string, enum: [PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
+          schema: { type: string, enum: [AWAITING_APPROVAL, CONFIRMED, COMPLETED, CLOSED, ALL, PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
         - in: query
           name: fromDate
           schema: { type: string, format: date }
@@ -377,7 +425,7 @@ paths:
           schema: { type: string, maxLength: 80 }
         - in: query
           name: status
-          schema: { type: string, enum: [PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
+          schema: { type: string, enum: [AWAITING_APPROVAL, CONFIRMED, COMPLETED, CLOSED, ALL, PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
         - in: query
           name: fromDate
           schema: { type: string, format: date }
@@ -392,12 +440,12 @@ paths:
           schema: { type: string, enum: [asc, desc], default: desc }
       responses:
         '200':
-          description: ZIP archive of individual PDF receipts
+          description: ZIP archive of individual PDF receipts for eligible transfers
           content:
             application/zip:
               schema: { type: string, format: binary }
         '403': { description: The role lacks permission for the requested records }
-        '404': { description: No approved receipts match the filters }
+        '404': { description: No eligible receipts match the filters }
   /transfers/summary:
     get:
       summary: Get transfer totals and status counts for the authenticated role
@@ -416,10 +464,76 @@ paths:
                       total: { type: integer, minimum: 0 }
                       byStatus: { type: object, additionalProperties: { type: integer, minimum: 0 } }
                       assignedByStatus: { type: object, additionalProperties: { type: integer, minimum: 0 } }
+  /transfers/archive:
+    get:
+      summary: List the authenticated user's archived or important role-visible transfers
+      description: Archive and importance markers are personal metadata. Archived transfers must be paid, rejected, or cancelled; the financial transfer record is unchanged.
+      parameters:
+        - in: query
+          name: view
+          schema: { type: string, enum: [archived, important], default: archived }
+        - in: query
+          name: q
+          schema: { type: string, maxLength: 80 }
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 100 }
+      responses:
+        '200': { description: Role-visible transfers in the selected personal archive view }
+        '400': { description: Invalid archive view or pagination filter }
+        '403': { description: Administrator lacks TRANSFERS_READ permission }
+  /transfers/{id}/archive:
+    patch:
+      summary: Archive or restore a role-visible terminal transfer for the current user
+      description: This changes only the current user's archive metadata and writes an audit record. Only paid, rejected, or cancelled transfers can be archived.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [archived]
+              properties:
+                archived: { type: boolean }
+      responses:
+        '200': { description: Updated personal archive state }
+        '403': { description: Administrator lacks TRANSFERS_READ permission }
+        '404': { description: Transfer not visible to the current user }
+        '409': { description: Transfer is not in a terminal state }
+  /transfers/{id}/important:
+    patch:
+      summary: Mark or unmark a role-visible transfer as important for the current user
+      description: Important markers are personal metadata and do not change transfer or ledger records. The action is audited.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [important]
+              properties:
+                important: { type: boolean }
+      responses:
+        '200': { description: Updated personal importance state }
+        '403': { description: Administrator lacks TRANSFERS_READ permission }
+        '404': { description: Transfer not visible to the current user }
   /transfers/{id}/receipt:
     get:
-      summary: Download the approved transfer PDF receipt
-      description: Available to Super Admin/Admin, the submitting customer, sender-side agent and assigned recipient-side agent. Receipt is informational and does not authorize payout.
+      summary: Download an eligible transfer PDF receipt
+      description: Available after assignment or administrator approval to Super Admin/Admin, the submitting customer, sender-side agent and assigned recipient-side agent. Receipt is informational and does not authorize payout.
       parameters:
         - in: path
           name: id
@@ -428,32 +542,38 @@ paths:
       responses:
         '200': { description: PDF receipt, content: { application/pdf: { schema: { type: string, format: binary } } } }
         '403': { description: Not authorized to download this receipt }
-        '409': { description: Receipt is not available until approval }
+        '409': { description: Receipt is not available until assignment or administrator approval }
+  /transfers/agents:
+    get:
+      summary: List active payout agents for authorized administrators
+      responses:
+        '200': { description: Active agent IDs and display names }
+        '403': { description: Administrator lacks transfer creation or assignment permission }
   /transfers/{id}/approve:
     post:
-      summary: Admin approves a transfer created by another user
+      summary: Admin approves a pending transfer created by another user that already has an assigned agent and reserved funds
       parameters:
         - in: path
           name: id
           required: true
           schema: { type: string }
       responses:
-        '200': { description: Transfer approved }
+        '200': { description: Transfer assigned and available for agent confirmation }
         '409': { description: Transfer is not pending or the approver created it }
   /transfers/{id}/assign:
     post:
-      summary: Admin assigns transfer and reserves agent funds
+      summary: Admin assigns or reassigns an agent only before confirmation, releases any previous reservation, reserves the new agent balance, and makes the transfer available for agent confirmation
       parameters:
         - in: path
           name: id
           required: true
           schema: { type: string }
       responses:
-        '200': { description: Transfer assigned }
+        '200': { description: Transfer assigned and ready for agent confirmation }
         '409': { description: Insufficient funds or invalid transfer state }
   /transfers/{id}/accept:
     post:
-      summary: Assigned agent accepts transfer for processing
+      summary: Assigned agent confirms transfer; reserved funds are committed from the agent wallet before payout
       parameters:
         - in: path
           name: id
@@ -463,7 +583,7 @@ paths:
         '200': { description: Transfer processing }
   /payments/transfers/{transferId}/payout:
     post:
-      summary: Agent records payout after confirming recipient details
+      summary: Agent records the recipient payout after confirming recipient details; funds committed at agent confirmation are not debited again
       parameters:
         - in: path
           name: transferId
@@ -600,9 +720,10 @@ paths:
         '200': { description: Transfer hold released }
   /transfers/{id}/cancel:
     post:
-      summary: Cancel a transfer and release its reservation
+      summary: Cancel a transfer before agent confirmation and release its reservation
       responses:
         '200': { description: Transfer cancelled }
+        '409': { description: Transfer is processing, paid, rejected or already cancelled }
   /ledger/wallet-check/{agentId}:
     get:
       summary: Compare agent wallet snapshots with wallet ledger lines
@@ -654,14 +775,14 @@ paths:
         '200': { description: Exchange-rate status changed }
   /transfers/my/receipts:
     get:
-      summary: List the authenticated customer's approved transfers
+      summary: List the authenticated customer's receipt-eligible transfers
       parameters:
         - in: query
           name: q
           schema: { type: string, maxLength: 80 }
         - in: query
           name: status
-          schema: { type: string, enum: [PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
+          schema: { type: string, enum: [AWAITING_APPROVAL, CONFIRMED, COMPLETED, CLOSED, ALL, PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
         - in: query
           name: fromDate
           schema: { type: string, format: date }
@@ -678,7 +799,7 @@ paths:
         '200': { description: Customer transfer receipts }
   /transfers/reference/{reference}/receipt:
     get:
-      summary: Download an approved transfer receipt by reference
+      summary: Download an eligible transfer receipt by reference
       responses:
         '200': { description: PDF receipt }
   /payments/mine:
@@ -711,6 +832,13 @@ paths:
   /audit-logs:
     get:
       summary: List audit records (AUDIT_READ)
+      parameters:
+        - in: query
+          name: resourceType
+          schema: { type: string }
+        - in: query
+          name: resourceId
+          schema: { type: string }
       responses:
         '200': { description: Audit records }
 

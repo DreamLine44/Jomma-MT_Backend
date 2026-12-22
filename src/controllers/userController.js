@@ -23,7 +23,7 @@ module.exports = (config) => ({
     if (!cleanName || cleanName.length > 100 || !isValidEmail(cleanEmail) ||
       (phone !== undefined && typeof phone !== 'string') || !isValidPhone(cleanPhone) ||
       !allowed.includes(role) || !isValidTemporaryPassword(password)) {
-      throw new AppError('Provide a valid name, email, phone using only numbers and + ( ) . - characters, permitted role, and initial password (at least 7 characters including a letter, maximum 72 UTF-8 bytes).');
+      throw new AppError('Provide a valid name, email, phone using only numbers and + ( ) . - characters, permitted role, and initial password (at least 12 Unicode characters including a letter, maximum 72 UTF-8 bytes).');
     }
     if (!Array.isArray(permissions)) throw new AppError('Permissions must be an array.');
     if (req.user.role !== 'SUPER_ADMIN' && permissions.length) {
@@ -106,7 +106,7 @@ module.exports = (config) => ({
     const password=typeof req.body.password==='string'?req.body.password:'';
     const passwordConfirm=typeof req.body.passwordConfirm==='string'?req.body.passwordConfirm:'';
     if((password||passwordConfirm)&&password!==passwordConfirm)throw new AppError('Initial passwords do not match.');
-    if(password&&!isValidTemporaryPassword(password))throw new AppError('Initial password must be at least 7 characters and include a letter, with no more than 72 UTF-8 bytes.');
+    if(password&&!isValidTemporaryPassword(password))throw new AppError('Initial password must be at least 12 Unicode characters and include a letter, with no more than 72 UTF-8 bytes.');
     if(!cleanName||cleanName.length>100||!isValidEmail(cleanEmail)||
       (req.body.phone!==undefined&&!isValidPhone(cleanPhone))||
       reason.length<5||reason.length>500) {
@@ -179,7 +179,7 @@ module.exports = (config) => ({
       }
     });
   }),
-  listUsers: asyncHandler(async(req,res)=>{const filter={};if(req.query.role!==undefined){if(typeof req.query.role!=='string'||!ROLES.includes(req.query.role))throw new AppError('Invalid role filter.');filter.role=req.query.role;}if(req.query.status!==undefined){if(typeof req.query.status!=='string'||!USER_STATUSES.includes(req.query.status))throw new AppError('Invalid account status filter.');filter.status=req.query.status;}const paging=pagination(req.query,25,100);const [users,total]=await Promise.all([User.find(filter).select('name email phone role permissions status createdAt +invitationAccepted').sort({createdAt:-1,_id:-1}).skip(paging.skip).limit(paging.limit),User.countDocuments(filter)]);res.json({success:true,data:users,pagination:{page:paging.page,limit:paging.limit,total}});}),
+  listUsers: asyncHandler(async(req,res)=>{const filter={};if(req.query.role!==undefined){if(typeof req.query.role!=='string'||!ROLES.includes(req.query.role))throw new AppError('Invalid role filter.');filter.role=req.query.role;}if(req.query.status!==undefined){if(typeof req.query.status!=='string')throw new AppError('Invalid account status filter.');if(req.query.status==='NOT_DISABLED')filter.status={$ne:'DISABLED'};else if(!USER_STATUSES.includes(req.query.status))throw new AppError('Invalid account status filter.');else filter.status=req.query.status;}const paging=pagination(req.query,25,100);const [users,total]=await Promise.all([User.find(filter).select('name email phone role permissions status createdAt +invitationAccepted').sort({createdAt:-1,_id:-1}).skip(paging.skip).limit(paging.limit),User.countDocuments(filter)]);res.json({success:true,data:users,pagination:{page:paging.page,limit:paging.limit,total}});}),
   updateUserStatus: asyncHandler(async(req,res)=>{
   if(!isValidObjectId(req.params.id))throw new AppError('Invalid user ID.');
   const {status,reason}=req.body;const cleanReason=String(reason||'').trim();

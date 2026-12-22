@@ -29,11 +29,11 @@ test('accepts only scalar 24-character hexadecimal MongoDB IDs', () => {
   assert.equal(isValidObjectId('not-an-object-id'), false);
 });
 
-test('accepts temporary passwords with seven or more characters and a letter', () => {
-  assert.equal(isValidTemporaryPassword('abc1234'), true);
-  assert.equal(isValidTemporaryPassword('ABC1234'), true);
-  assert.equal(isValidTemporaryPassword('ñ123456'), true);
-  assert.equal(isValidTemporaryPassword('abc123'), false);
+test('accepts temporary passwords with twelve or more Unicode characters and a letter', () => {
+  assert.equal(isValidTemporaryPassword('abc123456789'), true);
+  assert.equal(isValidTemporaryPassword('ABC123456789'), true);
+  assert.equal(isValidTemporaryPassword('ñ12345678901'), true);
+  assert.equal(isValidTemporaryPassword('abc12345678'), false);
   assert.equal(isValidTemporaryPassword('a😀'.repeat(3)), false);
   assert.equal(isValidTemporaryPassword('1234567'), false);
   assert.equal(isValidTemporaryPassword('a'.repeat(73)), false);

@@ -19,6 +19,12 @@ const schema = new mongoose.Schema({
   refreshTokenExpiresAt: { type: Date, select: false },
   passwordResetHash: { type: String, select: false },
   passwordResetExpiresAt: { type: Date, select: false },
+  twoFactorSecret: { type: String, select: false },
+  twoFactorPendingSecret: { type: String, select: false },
+  twoFactorChallengeHash: { type: String, select: false },
+  twoFactorChallengeExpiresAt: { type: Date, select: false },
+  twoFactorEnabled: { type: Boolean, default: false, select: false },
+  twoFactorRecoveryHashes: [{ type: String, select: false }],
   lastLoginAt: Date
 }, { timestamps: true, strict: 'throw' });
 schema.methods.verifyPassword = function (password) { return bcrypt.compare(password, this.passwordHash); };

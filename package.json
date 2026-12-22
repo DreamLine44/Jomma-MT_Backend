@@ -14,6 +14,8 @@
     "db:indexes": "node scripts/create-indexes.js",
     "test:unit": "node scripts/run-unit-tests.js",
     "test:integration": "node --test tests/integration/replicaSet.integration.test.js",
+    "deliver:outbox": "node scripts/process-delivery-outbox.js",
+    "audit:retain": "node scripts/retain-audit-logs.js",
     "check:syntax": "node scripts/check-syntax.js",
     "check:imports": "node scripts/check-imports.js"
   },

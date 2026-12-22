@@ -5,7 +5,10 @@ const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 const Transfer = require('../../src/models/Transfer');
 const User = require('../../src/models/User');
+const Notification = require('../../src/models/Notification');
 const AuditLog = require('../../src/models/AuditLog');
+const Wallet = require('../../src/models/Wallet');
+const LedgerEntry = require('../../src/models/LedgerEntry');
 const transferController = require('../../src/controllers/transferController');
 
 function mockTransaction(t) {
@@ -35,6 +38,7 @@ test('holding and releasing a processing transfer restores its original state', 
     save: async () => {}
   };
   t.mock.method(Transfer, 'findOne', () => ({ session: async () => record }));
+  t.mock.method(Notification, 'create', async () => []);
   t.mock.method(AuditLog, 'create', async () => []);
   const controller = transferController({});
   const request = {
@@ -60,10 +64,17 @@ test('a processing transfer cannot be cancelled while it is on hold', async t =>
     id: '507f191e810c19729de860ea',
     status: 'ON_HOLD',
     statusBeforeHold: 'PROCESSING',
-    assignedAgent: '507f191e810c19729de860eb'
+    assignedAgent: '507f191e810c19729de860eb',
+    payoutCurrency: 'EUR',
+    payoutAmountMinor: 10000,
+    reference: 'TRF-PROCESSING',
+    sender: '507f191e810c19729de860ed',
+    sourceAgent: null,
+    createdBy: '507f191e810c19729de860ee',
+    save: async () => {}
   };
   t.mock.method(Transfer, 'findById', () => ({ session: async () => record }));
-  t.mock.method(User, 'updateOne', async () => assert.fail('Cancellation must not release a processing transfer reservation'));
+  t.mock.method(User, 'updateOne', async () => assert.fail('Processing transfer must not release funds'));
 
   let failure;
   await transferController({}).cancelTransfer({
@@ -81,10 +92,17 @@ test('legacy held assigned transfers cannot be cancelled before release', async 
   const record = {
     id: '507f191e810c19729de860ea',
     status: 'ON_HOLD',
-    assignedAgent: '507f191e810c19729de860eb'
+    assignedAgent: '507f191e810c19729de860eb',
+    payoutCurrency: 'EUR',
+    payoutAmountMinor: 5000,
+    reference: 'TRF-LEGACY-HOLD',
+    sender: null,
+    sourceAgent: null,
+    createdBy: '507f191e810c19729de860ee',
+    save: async () => {}
   };
   t.mock.method(Transfer, 'findById', () => ({ session: async () => record }));
-  t.mock.method(User, 'updateOne', async () => assert.fail('Legacy held transfers must not release funds during cancellation'));
+  t.mock.method(User, 'updateOne', async () => assert.fail('Legacy held transfer must not release funds'));
 
   let failure;
   await transferController({}).cancelTransfer({
@@ -94,4 +112,25 @@ test('legacy held assigned transfers cannot be cancelled before release', async 
   }, { json: () => assert.fail('Legacy held transfer must not be cancelled') }, error => { failure = error; });
 
   assert.equal(failure.statusCode, 409);
+});
+
+test('releasing a legacy hold with an assigned agent requires agent confirmation', async t => {
+  mockTransaction(t);
+  const record = {
+    id: '507f1f77bcf86cd799439011',
+    status: 'ON_HOLD',
+    assignedAgent: '507f1f77bcf86cd799439012',
+    save: async () => {}
+  };
+  t.mock.method(Transfer, 'findOne', () => ({ session: async () => record }));
+  t.mock.method(Notification, 'create', async () => []);
+  t.mock.method(AuditLog, 'create', async () => []);
+
+  await call(transferController({}).releaseTransferHold, {
+    params: { id: record.id },
+    body: { reason: 'Resume legacy assignment' },
+    user: { _id: '507f1f77bcf86cd799439013', role: 'SUPER_ADMIN' }
+  });
+
+  assert.equal(record.status, 'ASSIGNED');
 });

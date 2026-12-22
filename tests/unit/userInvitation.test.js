@@ -77,7 +77,7 @@ test('member creation reports duplicate email and invalid phone precisely', asyn
     name: 'Existing Member',
     email: 'existing@example.com',
     role: 'CUSTOMER',
-    password: 'temp1234'
+    password: 'temp123456789'
   });
   assert.equal(duplicateResponse.status, 409);
   assert.equal(duplicateResponse.body.error.code, 'DUPLICATE_EMAIL');
@@ -91,7 +91,7 @@ test('member creation reports duplicate email and invalid phone precisely', asyn
     email: 'phone@example.com',
     phone: '+220 CALL ME',
     role: 'AGENT',
-    password: 'temp1234'
+    password: 'temp123456789'
   });
   assert.equal(phoneResponse.status, 400);
 });

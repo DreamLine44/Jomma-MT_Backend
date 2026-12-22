@@ -18,8 +18,8 @@ function loadEnv() {
   for (const key of ['JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET']) if (process.env[key].length < 32) throw new Error(`${key} must be at least 32 characters.`);
   if (process.env.JWT_ACCESS_SECRET === process.env.JWT_REFRESH_SECRET) throw new Error('JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be different values.');
   if (process.env.JWT_ACCESS_EXPIRES_IN) console.warn('JWT_ACCESS_EXPIRES_IN is unsupported and ignored; configure access-token lifetime with ACCESS_TOKEN_MINUTES.');
-  const port = Number(process.env.PORT || 5000), accessMinutes = Number(process.env.ACCESS_TOKEN_MINUTES || 15), refreshDays = Number(process.env.REFRESH_TOKEN_DAYS || 30), bcryptRounds = Number(process.env.BCRYPT_ROUNDS || 12), loginRateLimit = Number(process.env.LOGIN_RATE_LIMIT || 10), rateMaxAgeHours = Number(process.env.EXCHANGE_RATE_MAX_AGE_HOURS || 24);
-  if (![port, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, rateMaxAgeHours].every(Number.isInteger) || port < 1 || port > 65535 || accessMinutes < 1 || accessMinutes > 1440 || refreshDays < 1 || refreshDays > 365 || bcryptRounds < 10 || bcryptRounds > 15 || loginRateLimit < 1 || loginRateLimit > 100 || rateMaxAgeHours < 1 || rateMaxAgeHours > 720) throw new Error('Invalid numeric environment configuration.');
+  const port = Number(process.env.PORT || 5000), accessMinutes = Number(process.env.ACCESS_TOKEN_MINUTES || 15), refreshDays = Number(process.env.REFRESH_TOKEN_DAYS || 30), bcryptRounds = Number(process.env.BCRYPT_ROUNDS || 12), loginRateLimit = Number(process.env.LOGIN_RATE_LIMIT || 10), rateMaxAgeHours = Number(process.env.EXCHANGE_RATE_MAX_AGE_HOURS || 24), trustProxyHops = Number(process.env.TRUST_PROXY_HOPS || (process.env.NODE_ENV === 'production' ? 1 : 0));
+  if (![port, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, rateMaxAgeHours, trustProxyHops].every(Number.isInteger) || port < 1 || port > 65535 || accessMinutes < 1 || accessMinutes > 1440 || refreshDays < 1 || refreshDays > 365 || bcryptRounds < 10 || bcryptRounds > 15 || loginRateLimit < 1 || loginRateLimit > 100 || rateMaxAgeHours < 1 || rateMaxAgeHours > 720 || trustProxyHops < 0 || trustProxyHops > 5) throw new Error('Invalid numeric environment configuration.');
   const nodeEnv = process.env.NODE_ENV || 'development';
   if (!['development', 'test', 'production'].includes(nodeEnv)) throw new Error('NODE_ENV must be development, test, or production.');
   const corsOrigins = [...new Set((process.env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean))];
@@ -51,6 +51,17 @@ function loadEnv() {
       throw new Error('PASSWORD_RESET_WEBHOOK_URL must be a valid HTTP(S) URL; production requires HTTPS.');
     }
   }
+  const notificationWebhookUrl = (process.env.NOTIFICATION_WEBHOOK_URL || '').trim();
+  if (notificationWebhookUrl) {
+    try {
+      const url = new URL(notificationWebhookUrl);
+      if (!['https:', 'http:'].includes(url.protocol) || (nodeEnv === 'production' && url.protocol !== 'https:')) {
+        throw new Error();
+      }
+    } catch {
+      throw new Error('NOTIFICATION_WEBHOOK_URL must be a valid HTTP(S) URL; production requires HTTPS.');
+    }
+  }
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
   const passwordResetFromEmail = (process.env.PASSWORD_RESET_FROM_EMAIL || '').trim();
   const hasResendDelivery = Boolean(resendApiKey && passwordResetFromEmail);
@@ -67,7 +78,9 @@ function loadEnv() {
     bcryptRounds,
     loginRateLimit,
     rateMaxAgeHours,
+    trustProxyHops,
     passwordResetWebhookUrl: passwordResetWebhookUrl || null,
+    notificationWebhookUrl: notificationWebhookUrl || null,
     resendApiKey: resendApiKey || null,
     passwordResetFromEmail: passwordResetFromEmail || null,
     corsOrigins,

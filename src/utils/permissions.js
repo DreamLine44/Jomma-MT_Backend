@@ -12,6 +12,7 @@ function requiredPermission(req) {
   }
   if (path.includes('/transfers')) {
     if (method === 'GET') return 'TRANSFERS_READ';
+    if (path.endsWith('/archive') || path.endsWith('/important')) return 'TRANSFERS_READ';
     if (method === 'POST' && path === '/api/v1/transfers') return 'TRANSFERS_CREATE';
     if (path.endsWith('/approve') || path.endsWith('/reject')) return 'TRANSFERS_APPROVE';
     if (path.endsWith('/assign')) return 'TRANSFERS_ASSIGN';

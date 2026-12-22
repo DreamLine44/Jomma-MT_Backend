@@ -19,5 +19,6 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
-      - run: npm test -- --test-concurrency=1
+      - run: npm run test:unit -- --test-concurrency=1
+      - run: npm run test:integration
       - run: npm audit

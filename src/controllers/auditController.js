@@ -18,6 +18,10 @@ module.exports = () => ({
       if (typeof req.query.resourceType !== 'string' || req.query.resourceType.length > 80) throw new AppError('Invalid resource type filter.');
       filter.resourceType = req.query.resourceType;
     }
+    if (req.query.resourceId !== undefined) {
+      if (typeof req.query.resourceId !== 'string' || req.query.resourceId.length > 120) throw new AppError('Invalid resource ID filter.');
+      filter.resourceId = req.query.resourceId;
+    }
     const paging = pagination(req.query, 50, 100);
     const [rows, total] = await Promise.all([
       AuditLog.find(filter).populate('actor', 'name email role').sort({ createdAt: -1, _id: -1 }).skip(paging.skip).limit(paging.limit),

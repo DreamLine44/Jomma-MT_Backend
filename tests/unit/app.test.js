@@ -34,6 +34,17 @@ test('creates an Express app with liveness and request-id responses', async () =
   assert.match(response.headers['x-request-id'], /^[A-Za-z0-9._-]{1,128}$/);
 });
 
+test('uses the configured production proxy-hop count', () => {
+  const app = createApp({
+    nodeEnv: 'production',
+    trustProxyHops: 2,
+    corsOrigins: ['https://app.example.com'],
+    loginRateLimit: 10
+  });
+
+  assert.equal(app.get('trust proxy'), 2);
+});
+
 test('disables public customer registration in production', async () => {
   const app = createApp({
     nodeEnv: 'production',
@@ -75,6 +86,22 @@ test('limits password-reset requests independently of the general API limit', as
     nodeEnv: 'test',
     corsOrigins: [],
     loginRateLimit: 10
+  });
+
+  test('limits two-factor verification independently of the general API limit', async () => {
+    const app = createApp({
+      nodeEnv: 'test',
+      corsOrigins: [],
+      loginRateLimit: 10
+    });
+    const statuses = [];
+    for (let attempt = 0; attempt < 11; attempt += 1) {
+      const response = await request(app)
+        .post('/api/v1/auth/two-factor/verify')
+        .send({ challenge: 'invalid', code: '000000' });
+      statuses.push(response.status);
+    }
+    assert.deepEqual(statuses, [...Array(10).fill(401), 429]);
   });
   const statuses = [];
 

@@ -59,9 +59,12 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
     if (!isSpanish) return value;
     return ({
       'Reference': 'Referencia',
+      'Created by': 'Creado por',
+      'Creator role': 'Rol del creador',
       'Current status': 'Estado actual',
       'Created at': 'Fecha de creación',
-      'Approved at': 'Fecha de aprobación',
+      'Admin approval': 'Aprobación del administrador',
+      'Agent confirmed at': 'Confirmación del agente',
       'Assigned at': 'Fecha de asignación',
       'Paid at': 'Fecha de pago',
       'Sender': 'Remitente',
@@ -95,7 +98,12 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
       'Yes': 'Sí',
       'Not confirmed': 'No confirmado',
       'Keep this receipt and quote the reference when making an enquiry.': 'Conserva este recibo y cita la referencia si realizas una consulta.',
-      'This receipt is a reference document only. It is not proof of payout and does not authorize collection. The recipient-side agent must verify the live approved transfer and its unpaid status before recording payout.': 'Este recibo es solo un documento de referencia. No prueba el desembolso ni autoriza el cobro. El agente del destinatario debe verificar la transferencia aprobada activa y que siga sin pagarse antes de registrar el desembolso.',
+      'This receipt is a reference document only. It is not proof of payout and does not authorize collection. The assigned agent must verify the live transfer and its unpaid status before recording payout.': 'Este recibo es solo un documento de referencia. No prueba el desembolso ni autoriza el cobro. El agente asignado debe verificar la transferencia activa y que siga sin pagarse antes de registrar el desembolso.',
+      'Not required or not recorded': 'No requerida o no registrada',
+      'Super Administrator': 'Superadministrador',
+      'Administrator': 'Administrador',
+      'Agent': 'Agente',
+      'Customer': 'Cliente',
       'PENDING_APPROVAL': 'Pendiente de aprobación',
       'APPROVED': 'Aprobada',
       'ASSIGNED': 'Asignada',
@@ -110,10 +118,13 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
   };
   const fields = [
     ['Reference', transfer.reference],
+    ['Created by', transfer.createdBy?.name || transfer.createdBy?.email || translateReceipt('Not recorded')],
+    ['Creator role', transfer.createdBy?.role ? translateReceipt(({SUPER_ADMIN:'Super Administrator',ADMIN:'Administrator',AGENT:'Agent',CUSTOMER:'Customer'})[transfer.createdBy.role] || transfer.createdBy.role) : translateReceipt('Not recorded')],
     ['Current status', translateReceipt(transfer.status)],
     ['Created at', transfer.createdAt ? new Date(transfer.createdAt).toISOString() : '-'],
-    ['Approved at', transfer.approvedAt ? new Date(transfer.approvedAt).toISOString() : translateReceipt('Pending approval')],
+    ['Admin approval', transfer.approvedAt ? new Date(transfer.approvedAt).toISOString() : translateReceipt('Not required or not recorded')],
     ['Assigned at', transfer.assignedAt ? new Date(transfer.assignedAt).toISOString() : translateReceipt('Not assigned')],
+    ['Agent confirmed at', transfer.acceptedAt ? new Date(transfer.acceptedAt).toISOString() : translateReceipt('Not confirmed')],
     ['Paid at', transfer.paidAt ? new Date(transfer.paidAt).toISOString() : translateReceipt('Not yet paid')],
     ['Sender', transfer.senderName],
     ['Sender phone', transfer.senderPhone || translateReceipt('Not recorded')],
@@ -226,7 +237,8 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
   y -= 66;
 
   section('Processing details');
-  for (const [label, value] of fields.slice(3)) {
+  for (const [label, value] of fields) {
+    if (label === 'Reference' || label === 'Current status' || label === 'Created at') continue;
     if (label === 'Sender' || label === 'Sender phone' || label === 'Recipient' || label === 'Recipient phone' ||
       label === 'Amount sent' || label === 'Payout amount' || label === 'Exchange rate') continue;
     detail(label, value);
@@ -238,7 +250,7 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
     if (config.businessAddress) detail('Business address', config.businessAddress);
   }
 
-  const notice = translateReceipt('This receipt is a reference document only. It is not proof of payout and does not authorize collection. The recipient-side agent must verify the live approved transfer and its unpaid status before recording payout.');
+  const notice = translateReceipt('This receipt is a reference document only. It is not proof of payout and does not authorize collection. The assigned agent must verify the live transfer and its unpaid status before recording payout.');
   const noticeLines = wrapText(notice, 96);
   const noticeHeight = 29 + noticeLines.length * 10;
   ensureSpace(noticeHeight + 8);

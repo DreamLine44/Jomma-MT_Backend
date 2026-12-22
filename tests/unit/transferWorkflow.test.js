@@ -29,6 +29,16 @@ function invoke(handler, req) {
   });
 }
 
+function invokeCreate(handler, req) {
+  let statusCode;
+  return new Promise((resolve, reject) => {
+    handler(req, {
+      status(code) { statusCode = code; return this; },
+      json(body) { resolve({ statusCode, body }); }
+    }, reject);
+  });
+}
+
 function mockTransferQuery(transfer, method = 'findOne') {
   const query = { session: async () => transfer };
   return method === 'findById'
@@ -60,6 +70,91 @@ test('empty transfer submissions are rejected by backend validation', async () =
   }), /senderName is required/i);
 });
 
+test('payout-agent options are limited to active agents and authorized administrators', async t => {
+  const rows = [{ _id: agentId, name: 'Active Agent', email: 'agent@example.com', role: 'AGENT', status: 'ACTIVE' }];
+  const query = {
+    select(fields) { assert.equal(fields, '_id role status name email'); return this; },
+    sort(sort) { assert.deepEqual(sort, { name: 1, _id: 1 }); return this; },
+    lean: async () => rows
+  };
+  t.mock.method(User, 'find', filter => {
+    assert.deepEqual(filter, { role: 'AGENT', status: 'ACTIVE' });
+    return query;
+  });
+  const controller = transferController({});
+  const response = await invoke(controller.listTransferAgents, {
+    user: { role: 'ADMIN', permissions: ['TRANSFERS_CREATE'] }
+  });
+
+  assert.equal(response.data, rows);
+  await assert.rejects(invoke(controller.listTransferAgents, {
+    user: { role: 'ADMIN', permissions: [] }
+  }), { code: 'PERMISSION_DENIED' });
+});
+
+test('administrator transfer creation requires a payout agent', async () => {
+  const controller = transferController({});
+
+  await assert.rejects(invoke(controller.createTransfer, {
+    body: {
+      senderName: 'Admin Sender',
+      recipientName: 'Recipient Example',
+      recipientPhone: '+2201234567',
+      sourceCurrency: 'EUR',
+      sourceAmount: 10,
+      payoutCurrency: 'EUR'
+    },
+    user: { role: 'ADMIN', _id: adminId, permissions: ['TRANSFERS_ASSIGN'] },
+    get: () => 'admin-transfer-without-agent'
+  }), /Select an active payout agent/i);
+});
+
+test('administrator transfer creation reserves funds and sends the transfer to its selected agent', async t => {
+  mockTransaction(t);
+  const wallet = { availableMinor: 5000, reservedMinor: 0, version: 0, save: async () => {} };
+  const agent = { _id: agentId };
+  const createdTransfer = { id: transferId.toString(), status: 'ASSIGNED' };
+  const query = { session: async () => agent };
+  const priorQuery = {
+    session: async () => null,
+    then(resolve, reject) { return Promise.resolve(null).then(resolve, reject); }
+  };
+  t.mock.method(Transfer, 'findOne', () => priorQuery);
+  t.mock.method(Transfer, 'create', async documents => {
+    assert.equal(documents[0].status, 'ASSIGNED');
+    assert.equal(String(documents[0].assignedAgent), agentId.toString());
+    createdTransfer.reference = documents[0].reference;
+    return [createdTransfer];
+  });
+  t.mock.method(User, 'findOne', () => query);
+  t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  t.mock.method(LedgerEntry, 'create', async () => []);
+  t.mock.method(Notification, 'create', async () => []);
+  t.mock.method(AuditLog, 'create', async () => []);
+  const controller = transferController({});
+
+  const response = await invokeCreate(controller.createTransfer, {
+    body: {
+      senderName: 'Admin Sender',
+      recipientName: 'Recipient Example',
+      recipientPhone: '+2201234567',
+      sourceCurrency: 'EUR',
+      sourceAmount: 10,
+      payoutCurrency: 'EUR',
+      recipientAgentId: agentId.toString()
+    },
+    user: { role: 'ADMIN', _id: adminId, permissions: ['TRANSFERS_ASSIGN'] },
+    get: name => name === 'Idempotency-Key' ? 'admin-transfer-with-agent' : undefined,
+    ip: '127.0.0.1'
+  });
+
+  assert.equal(response.statusCode, 201);
+  assert.equal(response.body.data, createdTransfer);
+  assert.equal(wallet.availableMinor, 4000);
+  assert.equal(wallet.reservedMinor, 1000);
+});
+
 test('admin approval is rejected until a payout agent is assigned', async t => {
   mockTransaction(t);
   const transfer = makeTransfer();
@@ -77,7 +172,7 @@ test('admin approval is rejected until a payout agent is assigned', async t => {
   assert.equal(transfer.status, 'PENDING_APPROVAL');
 });
 
-test('assignment reserves agent funds while keeping transfer pending admin approval', async t => {
+test('assignment reserves agent funds and makes the transfer available for agent confirmation', async t => {
   mockTransaction(t);
   const transfer = makeTransfer();
   const wallet = {
@@ -103,7 +198,7 @@ test('assignment reserves agent funds while keeping transfer pending admin appro
     ip: '127.0.0.1'
   });
 
-  assert.equal(response.data.status, 'PENDING_APPROVAL');
+  assert.equal(response.data.status, 'ASSIGNED');
   assert.equal(String(transfer.assignedAgent), agentId.toString());
   assert.equal(wallet.availableMinor, 4000);
   assert.equal(wallet.reservedMinor, 1000);
@@ -154,6 +249,131 @@ test('agent cannot accept an assigned transfer without its full wallet reservati
   assert.equal(transfer.status, 'ASSIGNED');
 });
 
+test('agent confirmation moves an assigned transfer into processing', async t => {
+  mockTransaction(t);
+  const transfer = makeTransfer({ status: 'ASSIGNED', assignedAgent: agentId });
+  const wallet = { availableMinor: 4000, reservedMinor: 1000, paidOutMinor: 0, version: 1, save: async () => {} };
+  const query = { session: async () => transfer };
+  t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  t.mock.method(Transfer, 'findOne', () => query);
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  const ledgerCreate = t.mock.method(LedgerEntry, 'create', async () => []);
+  t.mock.method(AuditLog, 'create', async () => []);
+  const controller = transferController({});
+
+  const response = await invoke(controller.acceptTransfer, {
+    params: { id: transferId },
+    user: { _id: agentId, role: 'AGENT' },
+    ip: '127.0.0.1'
+  });
+
+  assert.equal(response.data.status, 'PROCESSING');
+  assert.equal(transfer.status, 'PROCESSING');
+  assert.ok(transfer.fundsCommittedAt instanceof Date);
+  assert.equal(wallet.reservedMinor, 0);
+  assert.equal(wallet.paidOutMinor, 1000);
+  assert.equal(wallet.availableMinor, 4000);
+  assert.equal(wallet.version, 2);
+  assert.equal(ledgerCreate.mock.calls.length, 1);
+});
+
+test('retrying agent confirmation returns the committed transfer without debiting again', async t => {
+  mockTransaction(t);
+  const transfer = makeTransfer({
+    status: 'PROCESSING',
+    assignedAgent: agentId,
+    fundsCommittedAt: new Date()
+  });
+  t.mock.method(Transfer, 'findOne', mockTransferQuery(transfer));
+  t.mock.method(User, 'updateOne', async () => assert.fail('A committed confirmation retry must not change the agent account.'));
+  t.mock.method(Wallet, 'findOne', () => assert.fail('A committed confirmation retry must not change the wallet.'));
+  t.mock.method(LedgerEntry, 'create', () => assert.fail('A committed confirmation retry must not write ledger entries.'));
+  const controller = transferController({});
+
+  const response = await invoke(controller.acceptTransfer, {
+    params: { id: transferId },
+    user: { _id: agentId, role: 'AGENT' },
+    ip: '127.0.0.1'
+  });
+
+  assert.equal(response.data, transfer);
+  assert.equal(transfer.status, 'PROCESSING');
+});
+
+test('reassigning the same agent repairs a legacy approved transfer for agent confirmation', async t => {
+  mockTransaction(t);
+  const transfer = makeTransfer({ status: 'APPROVED', assignedAgent: agentId });
+  const wallet = { reservedMinor: 1000 };
+  const query = { session: async () => ({ _id: agentId }) };
+  t.mock.method(Transfer, 'findById', mockTransferQuery(transfer, 'findById'));
+  t.mock.method(User, 'findOne', () => query);
+  t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  t.mock.method(Notification, 'create', async () => []);
+  t.mock.method(AuditLog, 'create', async () => []);
+  t.mock.method(LedgerEntry, 'create', () => assert.fail('Repairing an existing reservation must not post another reservation.'));
+
+  const response = await invoke(transferController({}).assignTransfer, {
+    params: { id: transferId },
+    body: { agentId: agentId.toString() },
+    user: { _id: adminId, role: 'ADMIN' },
+    ip: '127.0.0.1'
+  });
+
+  assert.equal(response.data.status, 'ASSIGNED');
+  assert.ok(transfer.assignedAt instanceof Date);
+});
+
+test('reassignment releases the previous agent reservation before reserving the new agent', async t => {
+  mockTransaction(t);
+  const nextAgentId = new mongoose.Types.ObjectId();
+  const transfer = makeTransfer({ status: 'ASSIGNED', assignedAgent: agentId });
+  const oldWallet = { availableMinor: 0, reservedMinor: 1000, version: 0, save: async () => {} };
+  const nextWallet = { availableMinor: 3000, reservedMinor: 0, version: 0, save: async () => {} };
+  const agentQuery = { session: async () => ({ _id: nextAgentId }) };
+  const walletQueries = [
+    { session: async () => oldWallet },
+    { session: async () => nextWallet }
+  ];
+  t.mock.method(Transfer, 'findById', mockTransferQuery(transfer, 'findById'));
+  t.mock.method(User, 'findOne', () => agentQuery);
+  t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  t.mock.method(Wallet, 'findOne', () => walletQueries.shift());
+  const ledgerCreate = t.mock.method(LedgerEntry, 'create', async () => []);
+  t.mock.method(Notification, 'create', async () => []);
+  t.mock.method(AuditLog, 'create', async () => []);
+  const controller = transferController({});
+
+  const response = await invoke(controller.assignTransfer, {
+    params: { id: transferId },
+    body: { agentId: nextAgentId.toString() },
+    user: { _id: adminId, role: 'ADMIN' },
+    ip: '127.0.0.1'
+  });
+
+  assert.equal(response.data.status, 'ASSIGNED');
+  assert.equal(String(transfer.assignedAgent), nextAgentId.toString());
+  assert.deepEqual(oldWallet, { availableMinor: 1000, reservedMinor: 0, version: 1, save: oldWallet.save });
+  assert.deepEqual(nextWallet, { availableMinor: 2000, reservedMinor: 1000, version: 1, save: nextWallet.save });
+  assert.equal(ledgerCreate.mock.calls.length, 2);
+});
+
+test('processing transfers cannot be reassigned', async t => {
+  mockTransaction(t);
+  const transfer = makeTransfer({ status: 'PROCESSING', assignedAgent: agentId });
+  t.mock.method(Transfer, 'findById', mockTransferQuery(transfer, 'findById'));
+  t.mock.method(User, 'findOne', () => assert.fail('Processing transfers must not query a replacement agent.'));
+
+  await assert.rejects(invoke(transferController({}).assignTransfer, {
+    params: { id: transferId },
+    body: { agentId: agentId.toString() },
+    user: { _id: adminId, role: 'ADMIN' },
+    ip: '127.0.0.1'
+  }), { statusCode: 409 });
+
+  assert.equal(transfer.status, 'PROCESSING');
+});
+
 test('rejecting a pending assigned transfer releases its agent wallet reservation', async t => {
   mockTransaction(t);
   const transfer = makeTransfer({ assignedAgent: agentId });
@@ -179,6 +399,33 @@ test('rejecting a pending assigned transfer releases its agent wallet reservatio
   });
 
   assert.equal(response.data.status, 'REJECTED');
+  assert.equal(wallet.availableMinor, 5000);
+  assert.equal(wallet.reservedMinor, 0);
+  assert.equal(wallet.version, 2);
+  assert.equal(ledgerCreate.mock.calls.length, 1);
+});
+
+test('cancelling an assigned transfer releases its wallet reservation', async t => {
+  mockTransaction(t);
+  const transfer = makeTransfer({ status: 'ASSIGNED', assignedAgent: agentId });
+  const wallet = { availableMinor: 4000, reservedMinor: 1000, version: 1, save: async () => {} };
+  t.mock.method(Transfer, 'findById', mockTransferQuery(transfer, 'findById'));
+  t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  const ledgerCreate = t.mock.method(LedgerEntry, 'create', async () => []);
+  t.mock.method(Notification, 'create', async () => []);
+  t.mock.method(AuditLog, 'create', async () => []);
+  const controller = transferController({});
+
+  const response = await invoke(controller.cancelTransfer, {
+    params: { id: transferId },
+    body: { reason: 'Cancelled after review' },
+    user: { _id: adminId, role: 'ADMIN' },
+    ip: '127.0.0.1'
+  });
+
+  assert.equal(response.message, 'Transfer cancelled; any wallet reservation was released.');
+  assert.equal(transfer.status, 'CANCELLED');
   assert.equal(wallet.availableMinor, 5000);
   assert.equal(wallet.reservedMinor, 0);
   assert.equal(wallet.version, 2);

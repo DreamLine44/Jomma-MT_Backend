@@ -2,11 +2,15 @@ const { isValidEmail, isValidObjectId, isValidPassword, isValidPhone } = require
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const User = require('../models/User');
+const AuthSession = require('../models/AuthSession');
 const AppError = require('../utils/AppError');
 const asyncHandler = require('../utils/asyncHandler');
 const audit = require('../services/auditService');
 const { withTransaction } = require('../services/transactionService');
+const { createTotpSecret, verifyTotp } = require('../utils/totp');
+const { enqueuePasswordReset } = require('../services/deliveryOutbox');
 
 function passwordResetEmail(token, language) {
   if (language === 'es') {
@@ -46,7 +50,7 @@ module.exports = (config) => ({
     if (!email || email.length > 254 || typeof password !== 'string' || Buffer.byteLength(password, 'utf8') > 72) {
       throw new AppError('A valid email and password (maximum 72 UTF-8 bytes) are required.');
     }
-    const candidate = await User.findOne({ email }).select('+passwordHash +invitationAccepted');
+    const candidate = await User.findOne({ email }).select('+passwordHash +invitationAccepted +twoFactorEnabled +twoFactorSecret');
     if (candidate?.status === 'PENDING' && candidate.invitationAccepted !== true) {
       throw new AppError('This invitation must be accepted before sign-in.', 401, 'INVITATION_REQUIRED');
     }
@@ -65,6 +69,33 @@ module.exports = (config) => ({
     if (candidate.status !== 'ACTIVE' && candidate.status !== 'PENDING') {
       throw new AppError('Account is unavailable.', 401, 'ACCOUNT_UNAVAILABLE');
     }
+    if (candidate.twoFactorEnabled) {
+      const challengeId = crypto.randomUUID();
+      const challengeExpiresAt = new Date(Date.now() + 5 * 60 * 1000);
+      await withTransaction(async (session) => {
+        const user = await User.findById(candidate._id)
+          .select('+invitationAccepted +twoFactorEnabled +twoFactorChallengeHash +twoFactorChallengeExpiresAt')
+          .session(session);
+        if (!user || !['ACTIVE', 'PENDING'].includes(user.status) ||
+          user.refreshTokenVersion !== candidate.refreshTokenVersion ||
+          (user.status === 'PENDING' && user.invitationAccepted !== true) ||
+          !user.twoFactorEnabled) {
+          throw new AppError('Account is unavailable.', 401, 'ACCOUNT_UNAVAILABLE');
+        }
+        user.twoFactorChallengeHash = crypto.createHash('sha256').update(challengeId).digest('hex');
+        user.twoFactorChallengeExpiresAt = challengeExpiresAt;
+        await user.save({ session });
+      });
+      const challenge = jwt.sign(
+        { sub: candidate.id, ver: candidate.refreshTokenVersion, purpose: 'two-factor', jti: challengeId },
+        config.accessSecret,
+        { expiresIn: '5m', algorithm: 'HS256' }
+      );
+      return res.status(202).json({
+        success: true,
+        data: { twoFactorRequired: true, challenge }
+      });
+    }
 
     const tokens = await withTransaction(async (session) => {
       const user = await User.findOne({ _id: candidate._id, status: { $in: ['ACTIVE', 'PENDING'] } })
@@ -75,15 +106,26 @@ module.exports = (config) => ({
       }
       if (!user) throw new AppError('Account is unavailable.', 401);
       const refreshToken = crypto.randomBytes(48).toString('hex');
-      user.refreshTokenVersion = (user.refreshTokenVersion || 0) + 1;
       const refreshTokenDigest = crypto.createHmac('sha256', config.refreshSecret).update(refreshToken).digest('hex');
       user.refreshTokenHash = await bcrypt.hash(refreshTokenDigest, config.bcryptRounds);
       user.refreshTokenExpiresAt = new Date(Date.now() + config.refreshDays * 86400000);
       user.lastLoginAt = new Date();
       await user.save({ session });
+      let authSession = null;
+      if (mongoose.connection.db) {
+        authSession = (await AuthSession.create([{
+          user: user._id,
+          refreshTokenHash: crypto.createHmac('sha256', config.refreshSecret).update(refreshToken).digest('hex'),
+          refreshTokenVersion: 0,
+          userVersion: user.refreshTokenVersion,
+          expiresAt: user.refreshTokenExpiresAt,
+          ip: req.ip,
+          userAgent: String(req.get('user-agent') || '').slice(0, 300)
+        }], { session, ordered: true }))[0];
+      }
       await audit({ authUser: user, ip: req.ip }, 'AUTH_LOGIN', 'User', user.id, null, { lastLoginAt: user.lastLoginAt }, null, session);
       return {
-        accessToken: jwt.sign({ sub: user.id, ver: user.refreshTokenVersion }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' }),
+        accessToken: jwt.sign({ sub: user.id, ver: authSession ? 0 : user.refreshTokenVersion, ...(authSession ? { sid: authSession.id, gen: user.refreshTokenVersion } : {}) }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' }),
         refreshToken,
         user: { id: user.id, name: user.name, email: user.email, phone: user.phone || '', role: user.role, permissions: user.permissions, status: user.status }
       };
@@ -97,19 +139,48 @@ module.exports = (config) => ({
     }
     const pair = await withTransaction(async (session) => {
       const user = await User.findById(userId).select('+refreshTokenHash +refreshTokenExpiresAt +invitationAccepted').session(session);
-      if (!user || !['ACTIVE', 'PENDING'].includes(user.status) || (user.status === 'PENDING' && user.invitationAccepted !== true) || !user.refreshTokenHash || !user.refreshTokenExpiresAt || user.refreshTokenExpiresAt <= new Date() || !(await bcrypt.compare(crypto.createHmac('sha256', config.refreshSecret).update(refreshToken).digest('hex'), user.refreshTokenHash))) {
+      const digest = crypto.createHmac('sha256', config.refreshSecret).update(refreshToken).digest('hex');
+      const authSessionRecord = mongoose.connection.db ? await AuthSession.findOne({
+        user: userId,
+        refreshTokenHash: digest
+      }).session(session) : null;
+      const authSession = authSessionRecord &&
+        authSessionRecord.revokedAt === undefined &&
+        authSessionRecord.expiresAt > new Date() &&
+        authSessionRecord.userVersion === user?.refreshTokenVersion
+        ? authSessionRecord
+        : null;
+      if (authSessionRecord && !authSession) {
+        throw new AppError('Refresh token is invalid, expired or revoked.', 401, 'INVALID_REFRESH_TOKEN');
+      }
+      if (!user || !['ACTIVE', 'PENDING'].includes(user.status) || (user.status === 'PENDING' && user.invitationAccepted !== true) ||
+        (!authSession && (!user.refreshTokenHash || !user.refreshTokenExpiresAt || user.refreshTokenExpiresAt <= new Date() || !(await bcrypt.compare(digest, user.refreshTokenHash))))) {
         throw new AppError('Refresh token is invalid, expired or revoked.', 401, 'INVALID_REFRESH_TOKEN');
       }
       const next = crypto.randomBytes(48).toString('hex');
       const nextDigest = crypto.createHmac('sha256', config.refreshSecret).update(next).digest('hex');
-      user.refreshTokenHash = await bcrypt.hash(nextDigest, config.bcryptRounds);
-      user.refreshTokenExpiresAt = new Date(Date.now() + config.refreshDays * 86400000);
-      user.refreshTokenVersion++;
-      await user.save({ session });
+      if (authSession) {
+        authSession.refreshTokenHash = nextDigest;
+        authSession.refreshTokenVersion++;
+        authSession.expiresAt = new Date(Date.now() + config.refreshDays * 86400000);
+        authSession.lastUsedAt = new Date();
+        await authSession.save({ session });
+      } else {
+        user.refreshTokenHash = await bcrypt.hash(nextDigest, config.bcryptRounds);
+        user.refreshTokenExpiresAt = new Date(Date.now() + config.refreshDays * 86400000);
+        user.refreshTokenVersion++;
+        await user.save({ session });
+      }
       await audit({ authUser: user, ip: req.ip }, 'AUTH_REFRESH', 'User', user.id, null, { refreshTokenRotated: true }, null, session);
-      return { id: user.id, refreshToken: next, version: user.refreshTokenVersion };
+      return {
+        id: user.id,
+        refreshToken: next,
+        version: authSession ? authSession.refreshTokenVersion : user.refreshTokenVersion,
+        generation: authSession ? user.refreshTokenVersion : null,
+        sessionId: authSession?.id
+      };
     });
-    const accessToken = jwt.sign({ sub: pair.id, ver: pair.version }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' });
+    const accessToken = jwt.sign({ sub: pair.id, ver: pair.version, ...(pair.sessionId ? { sid: pair.sessionId, gen: pair.generation } : {}) }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' });
     res.json({ success: true, data: { accessToken, refreshToken: pair.refreshToken, expiresIn: config.accessMinutes * 60 } });
   }),
   requestPasswordReset: asyncHandler(async (req, res) => {
@@ -133,20 +204,34 @@ module.exports = (config) => ({
         await audit({ authUser: user, ip: req.ip }, 'AUTH_PASSWORD_RESET_REQUESTED', 'User', user.id, null, { expiresInMinutes: 30 }, null);
 
         if (config.passwordResetWebhookUrl) {
+          let outbox = null;
+          const webhookPayload = {
+            userId: user.id,
+            email: user.email,
+            token,
+            expiresAt: user.passwordResetExpiresAt,
+            language: /^es(?:-|,|;|$)/i.test(String(req.get('accept-language') || '')) ? 'es' : 'en'
+          };
+          if (config.nodeEnv === 'production' && mongoose.connection.db) {
+            try {
+              outbox = await enqueuePasswordReset({ config, recipient: user.email, payload: webhookPayload });
+            } catch {
+              console.warn(`Password reset outbox write failed (request ${req.requestId}).`);
+            }
+          }
           try {
             const delivery = await fetch(config.passwordResetWebhookUrl, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({
-                userId: user.id,
-                email: user.email,
-                token,
-                expiresAt: user.passwordResetExpiresAt,
-                language: /^es(?:-|,|;|$)/i.test(String(req.get('accept-language') || '')) ? 'es' : 'en'
-              }),
+              body: JSON.stringify(webhookPayload),
               signal: AbortSignal.timeout(5000)
             });
             if (!delivery.ok) throw new Error('Webhook returned a non-success status.');
+            if (outbox) {
+              outbox.status = 'DELIVERED';
+              outbox.deliveredAt = new Date();
+              await outbox.save();
+            }
           } catch {
             console.warn(`Password reset delivery failed (request ${req.requestId}).`);
           }
@@ -154,21 +239,35 @@ module.exports = (config) => ({
           try {
             const language = /^es(?:-|,|;|$)/i.test(String(req.get('accept-language') || '')) ? 'es' : 'en';
             const email = passwordResetEmail(token, language);
+            const resendPayload = {
+              from: config.passwordResetFromEmail,
+              to: [user.email],
+              subject: email.subject,
+              text: email.text
+            };
+            let outbox = null;
+            if (config.nodeEnv === 'production' && mongoose.connection.db) {
+              try {
+                outbox = await enqueuePasswordReset({ config, recipient: user.email, payload: resendPayload });
+              } catch {
+                console.warn(`Password reset outbox write failed (request ${req.requestId}).`);
+              }
+            }
             const delivery = await fetch('https://api.resend.com/emails', {
               method: 'POST',
               headers: {
                 authorization: `Bearer ${config.resendApiKey}`,
                 'content-type': 'application/json'
               },
-              body: JSON.stringify({
-                from: config.passwordResetFromEmail,
-                to: [user.email],
-                subject: email.subject,
-                text: email.text
-              }),
+              body: JSON.stringify(resendPayload),
               signal: AbortSignal.timeout(8000)
             });
             if (!delivery.ok) throw new Error('Email provider returned a non-success status.');
+            if (outbox) {
+              outbox.status = 'DELIVERED';
+              outbox.deliveredAt = new Date();
+              await outbox.save();
+            }
           } catch {
             console.warn(`Password reset delivery failed (request ${req.requestId}).`);
           }
@@ -217,9 +316,190 @@ module.exports = (config) => ({
     });
     res.json({ success: true, message: 'Password reset. Please log in again.' });
   }),
+  verifyTwoFactor: asyncHandler(async (req, res) => {
+    const { challenge, code } = req.body;
+    if (typeof challenge !== 'string' || typeof code !== 'string') {
+      throw new AppError('A valid two-factor challenge and code are required.');
+    }
+    let payload;
+    try {
+      payload = jwt.verify(challenge, config.accessSecret, { algorithms: ['HS256'] });
+    } catch {
+      throw new AppError('The two-factor challenge is invalid or expired.', 401, 'INVALID_TWO_FACTOR_CHALLENGE');
+    }
+    if (!payload || payload.purpose !== 'two-factor' || !isValidObjectId(payload.sub) ||
+      typeof payload.jti !== 'string' || !/^[a-f0-9-]{36}$/i.test(payload.jti)) {
+      throw new AppError('The two-factor challenge is invalid or expired.', 401, 'INVALID_TWO_FACTOR_CHALLENGE');
+    }
+    const tokens = await withTransaction(async (session) => {
+      const user = await User.findById(payload.sub).select('+passwordHash +invitationAccepted +twoFactorEnabled +twoFactorSecret +twoFactorRecoveryHashes +twoFactorChallengeHash +twoFactorChallengeExpiresAt').session(session);
+      const challengeHash = crypto.createHash('sha256').update(payload.jti).digest('hex');
+      const challengeValid = user?.twoFactorChallengeHash === challengeHash &&
+        user.twoFactorChallengeExpiresAt instanceof Date &&
+        user.twoFactorChallengeExpiresAt > new Date();
+      const recoveryHash = crypto.createHash('sha256').update(String(code).toUpperCase()).digest('hex');
+      const recoveryIndex = Array.isArray(user?.twoFactorRecoveryHashes)
+        ? user.twoFactorRecoveryHashes.indexOf(recoveryHash)
+        : -1;
+      const validTotp = user?.twoFactorSecret ? verifyTotp(user.twoFactorSecret, code) : false;
+      if (!user || !['ACTIVE', 'PENDING'].includes(user.status) || payload.ver !== user.refreshTokenVersion ||
+        (user.status === 'PENDING' && user.invitationAccepted !== true) || !user.twoFactorEnabled ||
+        !challengeValid ||
+        (!validTotp && recoveryIndex < 0)) {
+        throw new AppError('The two-factor code is invalid.', 401, 'INVALID_TWO_FACTOR_CODE');
+      }
+      if (!validTotp && recoveryIndex >= 0) {
+        user.twoFactorRecoveryHashes.splice(recoveryIndex, 1);
+      }
+      user.twoFactorChallengeHash = undefined;
+      user.twoFactorChallengeExpiresAt = undefined;
+      const refreshToken = crypto.randomBytes(48).toString('hex');
+      const digest = crypto.createHmac('sha256', config.refreshSecret).update(refreshToken).digest('hex');
+      user.refreshTokenHash = await bcrypt.hash(digest, config.bcryptRounds);
+      user.refreshTokenExpiresAt = new Date(Date.now() + config.refreshDays * 86400000);
+      user.lastLoginAt = new Date();
+      await user.save({ session });
+      let authSession = null;
+      if (mongoose.connection.db) {
+        authSession = (await AuthSession.create([{
+          user: user._id,
+          refreshTokenHash: digest,
+          refreshTokenVersion: 0,
+          userVersion: user.refreshTokenVersion,
+          expiresAt: user.refreshTokenExpiresAt,
+          ip: req.ip,
+          userAgent: String(req.get('user-agent') || '').slice(0, 300)
+        }], { session, ordered: true }))[0];
+      }
+      await audit({ authUser: user, ip: req.ip }, 'AUTH_TWO_FACTOR_LOGIN', 'User', user.id, null, null, null, session);
+      return {
+        accessToken: jwt.sign({ sub: user.id, ver: authSession ? 0 : user.refreshTokenVersion, ...(authSession ? { sid: authSession.id, gen: user.refreshTokenVersion } : {}) }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' }),
+        refreshToken,
+        user: { id: user.id, name: user.name, email: user.email, phone: user.phone || '', role: user.role, permissions: user.permissions, status: user.status }
+      };
+    });
+    res.json({ success: true, data: tokens });
+  }),
+  setupTwoFactor: asyncHandler(async (req, res) => {
+    const secret = createTotpSecret();
+    await withTransaction(async (session) => {
+      const user = await User.findById(req.user._id).select('+twoFactorEnabled').session(session);
+      if (!user) throw new AppError('Account is unavailable.', 404);
+      if (user.twoFactorEnabled) throw new AppError('Two-factor authentication is already enabled.', 409, 'TWO_FACTOR_ALREADY_ENABLED');
+      user.twoFactorPendingSecret = secret;
+      await user.save({ session });
+    });
+    res.json({
+      success: true,
+      data: {
+        secret,
+        otpauthUri: `otpauth://totp/JT%20Transfer:${encodeURIComponent(req.user.email)}?secret=${secret}&issuer=JT%20Transfer`
+      }
+    });
+  }),
+  twoFactorStatus: asyncHandler(async (req, res) => {
+    const user = await User.findById(req.user._id).select('+twoFactorEnabled');
+    if (!user) throw new AppError('Account is unavailable.', 404);
+    res.json({ success: true, data: { enabled: user.twoFactorEnabled === true } });
+  }),
+  enableTwoFactor: asyncHandler(async (req, res) => {
+    const code = String(req.body.code || '');
+    let recoveryCodes = [];
+    await withTransaction(async (session) => {
+      const user = await User.findById(req.user._id).select('+twoFactorPendingSecret +twoFactorEnabled').session(session);
+      if (!user || !user.twoFactorPendingSecret) throw new AppError('Set up two-factor authentication first.', 409, 'TWO_FACTOR_SETUP_REQUIRED');
+      if (!verifyTotp(user.twoFactorPendingSecret, code)) throw new AppError('The two-factor code is invalid.', 400, 'INVALID_TWO_FACTOR_CODE');
+      user.twoFactorSecret = user.twoFactorPendingSecret;
+      user.twoFactorPendingSecret = undefined;
+      user.twoFactorEnabled = true;
+      recoveryCodes = Array.from({ length: 10 }, () => crypto.randomBytes(5).toString('hex').toUpperCase());
+      user.twoFactorRecoveryHashes = recoveryCodes.map((recoveryCode) =>
+        crypto.createHash('sha256').update(recoveryCode).digest('hex')
+      );
+      await user.save({ session });
+      await audit(req, 'AUTH_TWO_FACTOR_ENABLED', 'User', user.id, null, { enabled: true }, null, session);
+    });
+    res.json({ success: true, message: 'Two-factor authentication enabled.', data: { recoveryCodes } });
+  }),
+  disableTwoFactor: asyncHandler(async (req, res) => {
+    const code = String(req.body.code || '');
+    await withTransaction(async (session) => {
+      const user = await User.findById(req.user._id).select('+twoFactorEnabled +twoFactorSecret').session(session);
+      if (!user || !user.twoFactorEnabled) throw new AppError('Two-factor authentication is not enabled.', 409, 'TWO_FACTOR_NOT_ENABLED');
+      if (!verifyTotp(user.twoFactorSecret, code)) throw new AppError('The two-factor code is invalid.', 400, 'INVALID_TWO_FACTOR_CODE');
+      user.twoFactorEnabled = false;
+      user.twoFactorSecret = undefined;
+      user.twoFactorPendingSecret = undefined;
+      user.twoFactorChallengeHash = undefined;
+      user.twoFactorChallengeExpiresAt = undefined;
+      user.twoFactorRecoveryHashes = [];
+      await user.save({ session });
+      await audit(req, 'AUTH_TWO_FACTOR_DISABLED', 'User', user.id, { enabled: true }, { enabled: false }, null, session);
+    });
+    res.json({ success: true, message: 'Two-factor authentication disabled.' });
+  }),
+  listSessions: asyncHandler(async (req, res) => {
+    const rows = await AuthSession.find({
+      user: req.user._id,
+      revokedAt: { $exists: false },
+      expiresAt: { $gt: new Date() }
+    }).sort({ lastUsedAt: -1, createdAt: -1 }).select('createdAt lastUsedAt ip userAgent expiresAt');
+    res.json({ success: true, data: rows.map(row => ({
+      id: row.id,
+      createdAt: row.createdAt,
+      lastUsedAt: row.lastUsedAt,
+      ip: row.ip || '',
+      userAgent: row.userAgent || '',
+      expiresAt: row.expiresAt,
+      current: row.id === req.jwtPayload?.sid
+    })) });
+  }),
+  revokeSession: asyncHandler(async (req, res) => {
+    if (!isValidObjectId(req.params.id)) throw new AppError('Invalid session ID.');
+    const result = await withTransaction(async (session) => {
+      const row = await AuthSession.findOneAndUpdate(
+        { _id: req.params.id, user: req.user._id, revokedAt: { $exists: false } },
+        { $set: { revokedAt: new Date() } },
+        { new: true, session }
+      );
+      if (!row) throw new AppError('Session not found or already revoked.', 404, 'SESSION_NOT_FOUND');
+      await audit(req, 'AUTH_SESSION_REVOKED', 'AuthSession', row.id, null, { revoked: true }, null, session);
+      return row;
+    });
+    res.json({ success: true, data: { id: result.id, revoked: true } });
+  }),
+  revokeAllSessions: asyncHandler(async (req, res) => {
+    await withTransaction(async (session) => {
+      await AuthSession.updateMany(
+        { user: req.user._id, revokedAt: { $exists: false } },
+        { $set: { revokedAt: new Date() } },
+        { session }
+      );
+      await User.updateOne(
+        { _id: req.user._id },
+        { $unset: { refreshTokenHash: 1, refreshTokenExpiresAt: 1 }, $inc: { refreshTokenVersion: 1 } },
+        { session }
+      );
+      await audit(req, 'AUTH_ALL_SESSIONS_REVOKED', 'User', req.user.id, null, { revoked: true }, null, session);
+    });
+    res.json({ success: true, message: 'All sessions revoked.' });
+  }),
   logout: asyncHandler(async (req, res) => {
     await withTransaction(async (session) => {
-      await User.updateOne({ _id: req.user._id }, { $unset: { refreshTokenHash: 1, refreshTokenExpiresAt: 1 }, $inc: { refreshTokenVersion: 1 } }, { session });
+      if (req.jwtPayload?.sid && mongoose.connection.db) {
+        await AuthSession.updateOne(
+          { _id: req.jwtPayload.sid, user: req.user._id, revokedAt: { $exists: false } },
+          { $set: { revokedAt: new Date() } },
+          { session }
+        );
+      }
+      await User.updateOne(
+        { _id: req.user._id },
+        req.jwtPayload?.sid
+          ? { $unset: { refreshTokenHash: 1, refreshTokenExpiresAt: 1 } }
+          : { $unset: { refreshTokenHash: 1, refreshTokenExpiresAt: 1 }, $inc: { refreshTokenVersion: 1 } },
+        { session }
+      );
       await audit(req, 'AUTH_LOGOUT', 'User', req.user.id, null, { refreshTokenRevoked: true }, null, session);
     });
     res.json({ success: true, message: 'Logged out.' });

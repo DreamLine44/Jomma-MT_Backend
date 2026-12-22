@@ -11,6 +11,9 @@ test('maps Admin transfer permissions to the correct actions', () => {
   assert.equal(requiredPermission(route('POST', '/api/v1/transfers', '/abc/assign')), 'TRANSFERS_ASSIGN');
   assert.equal(requiredPermission(route('POST', '/api/v1/transfers', '/abc/cancel')), 'TRANSFERS_CANCEL');
   assert.equal(requiredPermission(route('GET', '/api/v1/transfers', '/')), 'TRANSFERS_READ');
+  assert.equal(requiredPermission(route('GET', '/api/v1/transfers', '/archive')), 'TRANSFERS_READ');
+  assert.equal(requiredPermission(route('PATCH', '/api/v1/transfers', '/abc/archive')), 'TRANSFERS_READ');
+  assert.equal(requiredPermission(route('PATCH', '/api/v1/transfers', '/abc/important')), 'TRANSFERS_READ');
 });
 
 test('maps Admin wallet, user, ledger, payment, rate and audit permissions', () => {

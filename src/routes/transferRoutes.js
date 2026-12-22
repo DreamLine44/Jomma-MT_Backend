@@ -13,8 +13,10 @@ module.exports = (config) => {
   router.get('/summary', controller.getTransferSummary);
   router.get('/export', controller.exportTransfersCsv);
   router.get('/receipts/archive', controller.exportReceiptArchive);
+  router.get('/archive', allowRoles('SUPER_ADMIN', 'ADMIN', 'AGENT', 'CUSTOMER'), controller.listTransferArchive);
   router.get('/my/receipts', allowRoles('CUSTOMER'), controller.listMyReceipts);
   router.get('/reference/:reference/receipt', controller.downloadReceiptByReference);
+  router.get('/agents', controller.listTransferAgents);
   router.get('/:id/receipt', validateObjectId('id'), controller.downloadReceipt);
   router.get('/:id', validateObjectId('id'), controller.getTransfer);
   router.post('/:id/approve', requireApprovedAccount, validateObjectId('id'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.approveTransfer);
@@ -24,6 +26,8 @@ module.exports = (config) => {
   router.post('/:id/hold', requireApprovedAccount, validateObjectId('id'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.holdTransfer);
   router.post('/:id/release-hold', requireApprovedAccount, validateObjectId('id'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.releaseTransferHold);
   router.post('/:id/cancel', requireApprovedAccount, validateObjectId('id'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.cancelTransfer);
+  router.patch('/:id/archive', allowRoles('SUPER_ADMIN', 'ADMIN', 'AGENT', 'CUSTOMER'), validateObjectId('id'), controller.updateTransferArchive);
+  router.patch('/:id/important', allowRoles('SUPER_ADMIN', 'ADMIN', 'AGENT', 'CUSTOMER'), validateObjectId('id'), controller.updateTransferImportance);
 
   return router;
 };

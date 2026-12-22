@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
 const { Readable, Writable } = require('node:stream');
 const Transfer = require('../../src/models/Transfer');
+const TransferArchive = require('../../src/models/TransferArchive');
+const AuditLog = require('../../src/models/AuditLog');
 const BusinessSettings = require('../../src/models/BusinessSettings');
 const transferController = require('../../src/controllers/transferController');
 
@@ -98,10 +100,157 @@ test('admin transfer summary requires transfer-read permission', async (t) => {
   assert.equal(countDocuments.mock.calls.length, 0);
 });
 
+test('archive listing is scoped to the current user and the selected view', async t => {
+  let pipeline;
+  t.mock.method(Transfer, 'aggregate', async value => {
+    pipeline = value;
+    return [{ data: [], total: [{ count: 4 }] }];
+  });
+  t.mock.method(Transfer, 'populate', async rows => rows);
+  let response;
+  const controller = transferController({});
+
+  await controller.listTransferArchive({
+    user: { role: 'CUSTOMER', _id: 'customer-id' },
+    query: { view: 'important', page: '2', limit: '2', q: 'TRF-1' }
+  }, {
+    json: body => { response = body; }
+  }, error => { throw error; });
+
+  assert.equal(pipeline[0].$match.sender, 'customer-id');
+  assert.equal(pipeline[1].$lookup.from, TransferArchive.collection.name);
+  assert.equal(pipeline[1].$lookup.pipeline[0].$match.$expr.$and[1].$eq[1], 'customer-id');
+  assert.deepEqual(pipeline[2].$set.archiveState.$ifNull[1], null);
+  assert.deepEqual(pipeline[3].$match, { 'archiveState.importantAt': { $ne: null } });
+  assert.deepEqual(response.pagination, { page: 2, limit: 2, total: 4 });
+});
+
+test('regular transfer listings leave archived transfers in the personal archive', async t => {
+  let pipeline;
+  let population;
+  t.mock.method(Transfer, 'aggregate', async value => {
+    pipeline = value;
+    return [{ data: [], total: [] }];
+  });
+  t.mock.method(Transfer, 'populate', async (rows, paths) => {
+    population = paths;
+    return rows;
+  });
+  const controller = transferController({});
+
+  await controller.listTransfers({
+    user: { role: 'CUSTOMER', _id: 'customer-id' },
+    query: { status: 'ACTIVE' }
+  }, {
+    json: body => { assert.equal(body.pagination.total, 0); }
+  }, error => { throw error; });
+
+  assert.deepEqual(pipeline[3].$match, { 'archiveState.archivedAt': null });
+  assert.deepEqual(population.map(path => path.path), ['assignedAgent', 'sourceAgent', 'createdBy']);
+});
+
+test('transfer view categories map to clear status groups', async t => {
+  const captured = [];
+  t.mock.method(Transfer, 'aggregate', async pipeline => {
+    captured.push(pipeline[0].$match.status);
+    return [{ data: [], total: [] }];
+  });
+  t.mock.method(Transfer, 'populate', async rows => rows);
+  const controller = transferController({});
+
+  for (const status of ['AWAITING_APPROVAL', 'CONFIRMED', 'COMPLETED', 'CLOSED', 'ALL']) {
+    await controller.listTransfers({
+      user: { role: 'SUPER_ADMIN', _id: 'admin-id' },
+      query: { status }
+    }, {
+      json: () => {}
+    }, error => { throw error; });
+  }
+
+  assert.deepEqual(captured, [
+    'PENDING_APPROVAL',
+    { $in: ['APPROVED', 'ASSIGNED', 'PROCESSING', 'ON_HOLD'] },
+    'PAID',
+    { $in: ['REJECTED', 'CANCELLED'] },
+    undefined
+  ]);
+});
+
+test('only terminal transfers can be archived', async t => {
+  let visibilityFilter;
+  t.mock.method(Transfer, 'findOne', async filter => {
+    visibilityFilter = filter;
+    return { _id: 'transfer-id', status: 'PROCESSING' };
+  });
+  const archiveUpdate = t.mock.method(TransferArchive, 'findOneAndUpdate', () => {
+    assert.fail('An active transfer must not be archived.');
+  });
+  const controller = transferController({});
+
+  await assert.rejects(controller.updateTransferArchive({
+    user: { role: 'AGENT', _id: 'agent-id' },
+    params: { id: 'transfer-id' },
+    body: { archived: true }
+  }, { json: () => assert.fail('Must not archive an active transfer.') }, error => { throw error; }), {
+    code: 'TRANSFER_NOT_ARCHIVABLE'
+  });
+
+  assert.deepEqual(visibilityFilter, {
+    _id: 'transfer-id',
+    $or: [{ assignedAgent: 'agent-id' }, { sourceAgent: 'agent-id' }]
+  });
+  assert.equal(archiveUpdate.mock.calls.length, 0);
+});
+
+test('important state is personal, persisted and audited', async t => {
+  mockTransaction(t);
+  const transfer = { _id: 'transfer-id', status: 'PROCESSING' };
+  t.mock.method(Transfer, 'findOne', async filter => {
+    assert.deepEqual(filter, { _id: 'transfer-id', sender: 'customer-id' });
+    return transfer;
+  });
+  let archiveFindCalls = 0;
+  t.mock.method(TransferArchive, 'findOne', filter => {
+    assert.deepEqual(filter, { user: 'customer-id', transfer: 'transfer-id' });
+    archiveFindCalls += 1;
+    return {
+      session() { return this; },
+      select() { return this; },
+      lean: async () => archiveFindCalls === 1 ? null : { archivedAt: null, importantAt: new Date('2026-02-01T00:00:00.000Z') }
+    };
+  });
+  let update;
+  t.mock.method(TransferArchive, 'findOneAndUpdate', (filter, updateValue, options) => {
+    update = { filter, updateValue, options };
+    return { lean: async () => ({ archivedAt: null, importantAt: new Date('2026-02-01T00:00:00.000Z') }) };
+  });
+  const auditWrite = t.mock.method(AuditLog, 'create', async () => []);
+  let response;
+  const controller = transferController({});
+
+  await controller.updateTransferImportance({
+    user: { role: 'CUSTOMER', _id: 'customer-id' },
+    params: { id: 'transfer-id' },
+    body: { important: true }
+  }, {
+    json: body => { response = body; }
+  }, error => { throw error; });
+
+  assert.deepEqual(update.filter, { user: 'customer-id', transfer: 'transfer-id' });
+  assert.ok(update.updateValue.$set.importantAt instanceof Date);
+  assert.equal(update.options.upsert, true);
+  assert.ok(update.options.session);
+  assert.equal(auditWrite.mock.calls[0].arguments[0][0].action, 'TRANSFER_MARKED_IMPORTANT');
+  assert.equal(auditWrite.mock.calls[0].arguments[0][0].resourceType, 'Transfer');
+  assert.equal(auditWrite.mock.calls[0].arguments[1].session, update.options.session);
+  assert.equal(response.data.importantAt.toISOString(), '2026-02-01T00:00:00.000Z');
+});
+
 test('receipt search is applied before pagination', async (t) => {
   let receivedFilter;
   const query = {
     select() { return this; },
+    populate() { return this; },
     sort() { return this; },
     skip() { return this; },
     limit() { return this; },
@@ -146,6 +295,8 @@ test('CSV export uses scoped, filtered, sorted records and protects spreadsheet 
     status: 'PAID',
     createdAt: new Date('2026-01-15T12:00:00.000Z'),
     approvedAt: new Date('2026-01-15T12:05:00.000Z'),
+    assignedAt: new Date('2026-01-15T12:10:00.000Z'),
+    acceptedAt: new Date('2026-01-15T12:15:00.000Z'),
     paidAt: new Date('2026-01-15T12:30:00.000Z'),
     senderName: 'Customer Example',
     senderPhone: '+220 1234567',
@@ -156,13 +307,15 @@ test('CSV export uses scoped, filtered, sorted records and protects spreadsheet 
     payoutAmountMinor: 5678,
     payoutCurrency: 'GMD',
     exchangeRate: 4.6,
+    createdBy: { name: 'Admin Example', role: 'ADMIN' },
     sourceAgent: { name: 'Sender Agent' },
     assignedAgent: { name: 'Recipient Agent' }
   };
   let filter;
   let sort;
+  let projection;
   const query = {
-    select() { return this; },
+    select(value) { projection = value; return this; },
     populate() { return this; },
     sort(value) { sort = value; return this; },
     lean() { return this; },
@@ -192,7 +345,10 @@ test('CSV export uses scoped, filtered, sorted records and protects spreadsheet 
   assert.deepEqual(sort, { sourceAmountMinor: 1, _id: 1 });
   assert.match(headers['content-type'], /^text\/csv/);
   assert.equal(headers['content-disposition'], 'attachment; filename=JT-Transfer-receipts.csv');
+  assert.match(projection, /assignedAt.*acceptedAt/);
   assert.match(output, /TRF-TEST-1/);
+  assert.match(output, /"Admin Example","ADMIN"/);
+  assert.match(output, /2026-01-15T12:10:00\.000Z","2026-01-15T12:15:00\.000Z"/);
   assert.match(output, /"'=1\+1"/);
   assert.match(output, /"12\.34","EUR","56\.78","GMD"/);
   assert.match(output, /"SUMMARY","Total matching records","1"/);
@@ -299,7 +455,7 @@ test('does not issue receipts for transfers cancelled before approval', async t 
   }, {
     setHeader: () => assert.fail('An ineligible receipt must not be generated.'),
     send: () => assert.fail('An ineligible receipt must not be generated.')
-  }, error => { throw error; }), /receipt becomes available after the transfer is approved/i);
+  }, error => { throw error; }), /receipt is available after assignment or administrator approval/i);
 });
 
 test('does not issue receipt by reference for a transfer cancelled before approval', async t => {
@@ -317,7 +473,7 @@ test('does not issue receipt by reference for a transfer cancelled before approv
   }, {
     setHeader: () => assert.fail('An ineligible receipt must not be generated.'),
     send: () => assert.fail('An ineligible receipt must not be generated.')
-  }, error => { throw error; }), /receipt becomes available after the transfer is approved/i);
+  }, error => { throw error; }), /receipt is available after assignment or administrator approval/i);
 });
 
 test('prevents a transfer creator from approving their own transfer', async t => {

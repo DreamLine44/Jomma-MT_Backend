@@ -25,3 +25,30 @@ test('MongoDB replica set supports atomic transactions and rollback', {
     await mongoose.disconnect();
   }
 });
+
+test('MongoDB replica set serializes concurrent balance increments', {
+  skip: !process.env.TEST_MONGODB_URI
+}, async () => {
+  const mongoose = require('mongoose');
+  const collectionName = `jomma_wallet_test_${Date.now()}`;
+  await mongoose.connect(process.env.TEST_MONGODB_URI);
+  const collection = mongoose.connection.collection(collectionName);
+  await collection.insertOne({ availableMinor: 1000 });
+
+  try {
+    await Promise.all([100, 200].map(async (amount) => {
+      const session = await mongoose.startSession();
+      try {
+        await session.withTransaction(async () => {
+          await collection.updateOne({}, { $inc: { availableMinor: amount } }, { session });
+        });
+      } finally {
+        await session.endSession();
+      }
+    }));
+    assert.equal((await collection.findOne({}))?.availableMinor, 1300);
+  } finally {
+    await collection.drop().catch(() => {});
+    await mongoose.disconnect();
+  }
+});

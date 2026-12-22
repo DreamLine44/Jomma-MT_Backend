@@ -1,5 +1,23 @@
 # Jomma-MT — Re-audit and hardening report (updated 2026-12-21)
 
+## 2026-12-22 remediation status
+
+- Aligned administrator-issued temporary passwords to the stronger 12-character account-password baseline and updated validators, tests, README, and OpenAPI.
+- Added validated `TRUST_PROXY_HOPS` configuration to production and non-production startup, replacing fixed one-hop proxy assumptions.
+- Added proxy-hop and temporary-password regression coverage and added the replica-set integration runner to backend CI.
+- Final local verification passed: 136 unit tests, JavaScript syntax/import checks, and production dependency audit.
+- The live replica-set integration test remains skipped until `TEST_MONGODB_URI` is supplied to CI or a disposable local replica set.
+
+## 2026-12-22 extended remediation status
+
+- Added per-session refresh-token records, session inventory, individual revocation, and revoke-all-session controls.
+- Added TOTP setup/enable/disable/login verification plus one-time recovery codes.
+- Added an AES-256-GCM encrypted password-reset and notification delivery outbox with bounded exponential retry and failed-attempt handling.
+- Added scheduled scripts for delivery outbox processing and audit-log retention.
+- Added `NOTIFICATION_WEBHOOK_URL`, `AUDIT_LOG_RETENTION_DAYS`, and documentation for scheduled operational jobs.
+- Added replica-set rollback and concurrent increment integration scenarios; both require `TEST_MONGODB_URI`.
+- Final local verification passed: 138 unit tests, JavaScript syntax/import checks, and production dependency audit.
+
 **Scope:** Backend and frontend source review, targeted fixes, tests, production dependency audit, OpenAPI validation, and follow-up remediation verification. The live database/readiness check below was performed on 2026-12-20, not during the 2026-12-21 code changes.
 **Database:** During the 2026-12-20 check, existing local configuration was used without printing or changing credentials. MongoDB connectivity and required indexes were verified; no customer or accounting documents were read or modified. Index metadata had previously been updated through `npm run db:indexes`. No live database was accessed during the 2026-12-21 remediation verification.
 **Assessment:** Improved and verified, but not production-certified. Outstanding operational, integration, and regulatory work remains listed below.
@@ -22,7 +40,7 @@
 - The frontend dashboard loads role-authorized datasets together during initial load and refreshes targeted datasets for pagination/search changes.
 - Added English and Spanish UI localization with a persistent language selector, browser-language fallback, locale-aware dates/currency, and `Accept-Language` hints for API requests. Spanish PDF receipts and password-reset delivery language hints are supported.
 - Fixed localized child rendering to preserve React list keys and prevent the browser console warning observed during the sign-in smoke test.
-- Admin-issued temporary passwords now require at least 7 characters and one letter, while retaining bcrypt's 72-byte limit; the creation form tells recipients to change it from Account Security after sign-in. Customer registration and user-selected password changes keep their existing stronger minimum.
+- Admin-issued temporary passwords now require at least 12 Unicode characters and one letter, while retaining bcrypt's 72-byte limit; the creation form tells recipients to change it from Account Security after sign-in. Customer registration and user-selected password changes keep the same strong minimum.
 - Dashboard KPI cards now use role-scoped server-side counts instead of counts from the first paginated page. Agent payout-ready figures distinguish recipient-side assignments from sender-side visibility; active-agent totals use filtered pagination counts.
 - Reworked the role-scoped transfer summary to use parallel `countDocuments` queries instead of the failing grouped aggregation, retaining the complete transfer-status breakdown and agent assignment counts.
 - Customer receipt search now runs server-side across reference/name/phone before pagination, and validates query types and lengths.
@@ -96,7 +114,7 @@
 ## Remaining blockers — not certified for live operation
 
 1. **Reset delivery:** configure and verify a production Resend sender domain/API key or a trusted HTTPS webhook to enable recovery. Without one, password-reset requests are unavailable. Delivery is not durable yet: retries, queueing, delivery monitoring and alerting remain to be implemented.
-2. **Database/proxy deployment:** configure Railway's backend service to run `npm run db:indexes` as its pre-deploy command if you want application indexes applied automatically on every deployment. Duplicate ledger records intentionally block unsafe unique-index creation and require manual reconciliation. The rate-limit TTL index is created automatically at API startup if missing. Verify the production ingress/load-balancer topology against the one-hop `trust proxy` setting; incorrect proxy trust can cause requests to be grouped by the wrong IP or allow clients to influence rate-limit identity.
+2. **Database/proxy deployment:** application indexes and the rate-limit TTL index are now created automatically at API startup. Duplicate ledger records intentionally block unsafe unique-index creation and require manual reconciliation. Set `TRUST_PROXY_HOPS` from the verified ingress/load-balancer topology; incorrect proxy trust can cause requests to be grouped by the wrong IP or allow clients to influence rate-limit identity.
 3. **Integration and concurrency testing:** run the skipped transaction suite only against a disposable MongoDB replica set. Add broader endpoint-level tests for permissions, funding, assignment/reassignment, payout retries, concurrent reservations, receipts and reconciliation. Never point destructive integration tests at production data.
 4. **Frontend integration:** run authenticated end-to-end flows against a staging API and verify responsive desktop/mobile behavior in real browsers; current frontend tests/build/lint do not prove all role/API combinations work in deployment.
    - Review remaining dynamic backend errors and content for complete Spanish coverage; unknown server-generated messages may remain in English.

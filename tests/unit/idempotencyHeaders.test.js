@@ -99,7 +99,8 @@ test('transfer retries replay before checking current source-agent eligibility',
       manualRate: null,
       manualPayoutMinor: null,
       pricingOverrideReason: '',
-      sourceAgentId: agentId
+      sourceAgentId: agentId,
+      recipientAgentId: '507f1f77bcf86cd799439013'
     }))
     .digest('hex');
   const existing = { id: 'transfer-1', idempotencyPayloadHash: payloadHash };
@@ -116,9 +117,10 @@ test('transfer retries replay before checking current source-agent eligibility',
       sourceCurrency: 'EUR',
       sourceAmount: 1,
       payoutCurrency: 'EUR',
-      sourceAgentId: agentId
+      sourceAgentId: agentId,
+      recipientAgentId: '507f1f77bcf86cd799439013'
     },
-    user: { id: actorId, _id: actorId, role: 'ADMIN' },
+    user: { id: actorId, _id: actorId, role: 'ADMIN', permissions: ['TRANSFERS_ASSIGN'] },
     get: name => name === 'Idempotency-Key' ? 'transfer-retry-key' : undefined
   }, {
     status(code) { status = code; return this; },

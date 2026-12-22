@@ -2,29 +2,25 @@
 
 const mongoose = require('mongoose');
 const User = require('../models/User');
-const Wallet = require('../models/Wallet');
-const WalletFunding = require('../models/WalletFunding');
-const WalletAdjustment = require('../models/WalletAdjustment');
-const Transfer = require('../models/Transfer');
-const LedgerEntry = require('../models/LedgerEntry');
-
-const REQUIRED_UNIQUE_INDEXES = [
-  [User, { email: 1 }],
-  [User, { role: 1 }],
-  [User, { passwordResetHash: 1, passwordResetExpiresAt: 1 }],
-  [User, { invitationTokenHash: 1 }],
-  [Wallet, { agent: 1, currency: 1 }],
-  [WalletFunding, { reference: 1 }],
-  [WalletFunding, { createdBy: 1, idempotencyKey: 1 }],
-  [WalletAdjustment, { reference: 1 }],
-  [WalletAdjustment, { createdBy: 1, idempotencyKey: 1 }],
-  [Transfer, { reference: 1 }],
-  [Transfer, { createdBy: 1, idempotencyKey: 1 }],
-  [Transfer, { assignedAgent: 1, payoutIdempotencyKey: 1 }],
-  [LedgerEntry, { transactionId: 1, account: 1, currency: 1 }]
-];
+const AuthSession = require('../models/AuthSession');
+const { REQUIRED_UNIQUE_INDEXES, initializeApplicationIndexes } = require('../services/indexSetup');
 
 async function ensureRateLimitIndex(collection = mongoose.connection.collection('rate_limit_buckets')) {
+  let indexes = [];
+  try {
+    indexes = await collection.indexes();
+  } catch (error) {
+    if (error.code !== 26 && error.codeName !== 'NamespaceNotFound') throw error;
+  }
+
+  if (indexes.some(index => index.key.expiresAt === 1 && index.expireAfterSeconds === 0)) return;
+  await collection.createIndex(
+    { expiresAt: 1 },
+    { expireAfterSeconds: 0, name: 'rate_limit_expiry_ttl' }
+  );
+}
+
+async function ensureAuthSessionTTLIndex(collection = AuthSession.collection) {
   let indexes = [];
   try {
     indexes = await collection.indexes();
@@ -34,7 +30,7 @@ async function ensureRateLimitIndex(collection = mongoose.connection.collection(
   if (indexes.some(index => index.key.expiresAt === 1 && index.expireAfterSeconds === 0)) return;
   await collection.createIndex(
     { expiresAt: 1 },
-    { expireAfterSeconds: 0, name: 'rate_limit_expiry_ttl' }
+    { expireAfterSeconds: 0, name: 'auth_session_expiry_ttl' }
   );
 }
 
@@ -51,32 +47,32 @@ async function verifyCriticalIndexes() {
     try {
       indexes = await Model.collection.indexes();
     } catch (error) {
-      throw new Error(`Cannot verify indexes for ${Model.collection.collectionName}. Run \"npm run db:indexes\" first. ${error.message}`);
+      throw new Error(`Cannot verify indexes for ${Model.collection.collectionName} after automatic setup. ${error.message}`);
     }
     const found = indexes.find(index => index.unique === true && sameKeyPattern(index.key, keyPattern));
     if (!found) {
       throw new Error(
-        `Required unique database index is missing for ${Model.collection.collectionName} ${JSON.stringify(keyPattern)}. Run "npm run db:indexes" before starting the API.`
+        `Required unique database index is missing for ${Model.collection.collectionName} ${JSON.stringify(keyPattern)} after automatic setup.`
       );
     }
 
     if (Model === User && keyPattern.role && found.partialFilterExpression?.role !== 'SUPER_ADMIN') {
-      throw new Error('The Super Admin uniqueness index is outdated. Run \"npm run db:indexes\" to rebuild it safely.');
+      throw new Error('The Super Admin uniqueness index is outdated after automatic setup.');
     }
 
     if (keyPattern.idempotencyKey || keyPattern.payoutIdempotencyKey) {
       const field = keyPattern.idempotencyKey ? 'idempotencyKey' : 'payoutIdempotencyKey';
       if (found.partialFilterExpression?.[field]?.$type !== 'string') {
-        throw new Error(`The ${Model.collection.collectionName} ${field} index is outdated. Run "npm run db:indexes" to rebuild it safely.`);
+        throw new Error(`The ${Model.collection.collectionName} ${field} index is outdated after automatic setup.`);
       }
     }
 
     if (keyPattern.passwordResetHash && found.partialFilterExpression?.passwordResetHash?.$type !== 'string') {
-      throw new Error('The password reset token index is outdated. Run "npm run db:indexes" to rebuild it safely.');
+      throw new Error('The password reset token index is outdated after automatic setup.');
     }
 
     if (keyPattern.invitationTokenHash && found.partialFilterExpression?.invitationTokenHash?.$type !== 'string') {
-      throw new Error('The invitation token index is outdated. Run "npm run db:indexes" to rebuild it safely.');
+      throw new Error('The invitation token index is outdated after automatic setup.');
     }
   }
 
@@ -96,6 +92,11 @@ async function connectDatabase(uri) {
   await mongoose.connect(uri, {
     autoIndex: false,
     serverSelectionTimeoutMS: 10000,
+    connectTimeoutMS: 10000,
+    socketTimeoutMS: 45000,
+    heartbeatFrequencyMS: 10000,
+    retryWrites: true,
+    retryReads: true,
     maxPoolSize: 20,
     minPoolSize: 2
   });
@@ -113,8 +114,10 @@ async function connectDatabase(uri) {
   }
 
   await ensureRateLimitIndex();
+  await ensureAuthSessionTTLIndex();
+  await initializeApplicationIndexes({ log: message => console.log(message) });
   await verifyCriticalIndexes();
   console.log(`MongoDB connected and critical indexes verified: ${mongoose.connection.host}/${mongoose.connection.name}`);
 }
 
-module.exports = { connectDatabase, ensureRateLimitIndex, verifyCriticalIndexes };
+module.exports = { connectDatabase, ensureRateLimitIndex, ensureAuthSessionTTLIndex, verifyCriticalIndexes };

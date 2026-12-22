@@ -8,7 +8,7 @@ function isValidEmail(value) {
 
 function isValidTemporaryPassword(value) {
   return typeof value === 'string'
-    && Array.from(value).length >= 7
+    && Array.from(value).length >= 12
     && /\p{L}/u.test(value)
     && Buffer.byteLength(value, 'utf8') <= 72;
 }

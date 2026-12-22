@@ -7,7 +7,7 @@ test('creates a downloadable PDF receipt with reference and non-proof notice', (
     reference: 'TRF-TEST123', status: 'PAID', createdAt: new Date('2026-12-19T10:00:00Z'),
     senderName: 'Sender Example', senderPhone: '+34123456789', recipientName: 'Recipient Example', recipientPhone: '+2201234567',
     sourceAmountMinor: 10000, sourceCurrency: 'EUR', payoutAmountMinor: 750000, payoutCurrency: 'GMD', exchangeRate: 75,
-    sourceAgent: { name: 'Sender Agent' }, assignedAgent: { name: 'Recipient Agent' }, recipientConfirmed: true, approvedAt: new Date('2026-12-19T10:05:00Z'), paidAt: new Date('2026-12-19T11:00:00Z')
+    sourceAgent: { name: 'Sender Agent' }, assignedAgent: { name: 'Recipient Agent' }, createdBy: { name: 'Admin Example', role: 'ADMIN' }, recipientConfirmed: true, approvedAt: new Date('2026-12-19T10:05:00Z'), paidAt: new Date('2026-12-19T11:00:00Z')
   }, { businessName: 'Jomma-MT', businessPhone: '+2201234567', businessAddress: 'The Gambia' });
   const text = pdf.toString('latin1');
   assert.ok(text.startsWith('%PDF-1.4'));
@@ -28,8 +28,12 @@ test('creates a downloadable PDF receipt with reference and non-proof notice', (
   assert.ok(text.includes('+2201234567'));
   assert.ok(text.includes('Sender Agent'));
   assert.ok(text.includes('Recipient Agent'));
+  assert.ok(text.includes('Admin Example'));
+  assert.ok(text.includes('Creator role'));
   assert.ok(text.includes('not proof of payout'));
   assert.ok(text.includes('Recipient details checked'));
+  assert.ok(text.includes('Admin approval'));
+  assert.ok(text.includes('Agent confirmed at'));
   assert.ok(text.endsWith('%%EOF'));
 });
 
