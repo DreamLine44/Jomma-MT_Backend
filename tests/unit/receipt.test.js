@@ -12,6 +12,17 @@ test('creates a downloadable PDF receipt with reference and non-proof notice', (
   const text = pdf.toString('latin1');
   assert.ok(text.startsWith('%PDF-1.4'));
   assert.ok(text.includes('TRF-TEST123'));
+  assert.ok(text.includes('(JT Transfer)'));
+  assert.ok(text.includes('/Subtype /Image'));
+  assert.ok(text.includes('/Logo Do'));
+  const startXref = Number(text.match(/startxref\n(\d+)\n%%EOF$/)?.[1]);
+  assert.equal(text.slice(startXref, startXref + 5), 'xref\n');
+  const xrefLines = text.slice(startXref).split('\n');
+  const objectCount = Number(xrefLines[1].split(' ')[1]);
+  for (let objectId = 1; objectId < objectCount; objectId += 1) {
+    const offset = Number(xrefLines[2 + objectId].slice(0, 10));
+    assert.ok(text.startsWith(`${objectId} 0 obj\n`, offset));
+  }
   assert.ok(text.includes('JOMMA-MT'));
   assert.ok(text.includes('Business phone'));
   assert.ok(text.includes('+2201234567'));
@@ -74,7 +85,7 @@ test('creates a Spanish receipt with accented text and translated payout labels'
   assert.ok(text.includes('RECIBO DE TRANSFERENCIA'));
   assert.ok(text.includes('Teléfono del remitente'));
   assert.ok(text.includes('José Núñez'));
-  assert.ok(text.includes('Importe del desembolso'));
+  assert.ok(text.includes('IMPORTE DEL DESEMBOLSO'));
   assert.ok(text.includes('Sí'));
   assert.ok(text.includes('Este recibo es solo un documento de referencia.'));
 });
