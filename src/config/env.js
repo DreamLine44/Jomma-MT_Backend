@@ -22,10 +22,11 @@ function loadEnv() {
   if (![port, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, rateMaxAgeHours, trustProxyHops].every(Number.isInteger) || port < 1 || port > 65535 || accessMinutes < 1 || accessMinutes > 1440 || refreshDays < 1 || refreshDays > 365 || bcryptRounds < 10 || bcryptRounds > 15 || loginRateLimit < 1 || loginRateLimit > 100 || rateMaxAgeHours < 1 || rateMaxAgeHours > 720 || trustProxyHops < 0 || trustProxyHops > 5) throw new Error('Invalid numeric environment configuration.');
   const nodeEnv = process.env.NODE_ENV || 'development';
   if (!['development', 'test', 'production'].includes(nodeEnv)) throw new Error('NODE_ENV must be development, test, or production.');
-  const corsOrigins = [...new Set((process.env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean))];
-  if (nodeEnv === 'production' && corsOrigins.length === 0) {
-    throw new Error('CORS_ORIGINS must include the HTTPS frontend origin in production.');
-  }
+  const configuredCorsOrigins = (process.env.CORS_ORIGINS || '').split(',').map(origin => origin.trim()).filter(Boolean);
+  const corsOrigins = [...new Set([
+    ...configuredCorsOrigins,
+    ...(nodeEnv === 'production' ? ['https://jmma-mt-frontend.vercel.app'] : [])
+  ])];
   for (const origin of corsOrigins) {
     let parsedOrigin;
     try {

@@ -53,6 +53,21 @@ test('disables public customer registration in production', async () => {
     rateLimitStoreFactory: () => new rateLimit.MemoryStore()
   });
 
+  test('allows the deployed frontend origin in production', async () => {
+    const app = createApp({
+      nodeEnv: 'production',
+      corsOrigins: ['https://jmma-mt-frontend.vercel.app'],
+      loginRateLimit: 10,
+      rateLimitStoreFactory: () => new rateLimit.MemoryStore()
+    });
+    const response = await request(app)
+      .get('/health/live')
+      .set('Origin', 'https://jmma-mt-frontend.vercel.app');
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers['access-control-allow-origin'], 'https://jmma-mt-frontend.vercel.app');
+  });
+
   const response = await request(app)
     .post('/api/v1/auth/register')
     .send({ name: 'Customer', email: 'customer@example.com', password: 'a-secure-password' });

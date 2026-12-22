@@ -608,10 +608,14 @@ module.exports = (config) => ({
           const wallet=await Wallet.findOne({agent:agentId,currency:transfer.payoutCurrency}).session(session);
           if(!wallet||wallet.reservedMinor<transfer.payoutAmountMinor)throw new AppError('The existing agent assignment does not have a full wallet reservation. Reassign it to an agent with sufficient balance.',409,'INSUFFICIENT_FUNDS');
           const before={status:transfer.status,assignedAgent:transfer.assignedAgent};
-          transfer.status='ASSIGNED';
+          const wasPending=transfer.status==='PENDING_APPROVAL';
+          if(transfer.status==='APPROVED')transfer.status='ASSIGNED';
           transfer.assignedAt=transfer.assignedAt||new Date();
           await transfer.save({session});
-          await Notification.create([{user:agentId,title:'Transfer ready for confirmation',message:`Transfer ${transfer.reference} is ready for your confirmation.`,type:'TRANSFER'}],{session});
+          const pendingMessage=wasPending
+            ? `Transfer ${transfer.reference} is assigned to you and awaits administrator approval.`
+            : `Transfer ${transfer.reference} is ready for your confirmation.`;
+          await Notification.create([{user:agentId,title:wasPending?'Transfer assigned':'Transfer ready for confirmation',message:pendingMessage,type:'TRANSFER'}],{session});
           await audit(req,'TRANSFER_ASSIGNED','Transfer',transfer.id,before,{status:transfer.status,assignedAgent:agentId},null,session);
         }
         return transfer;
@@ -650,13 +654,21 @@ module.exports = (config) => ({
       ],session});
       const before={status:transfer.status,assignedAgent:transfer.assignedAgent};
       const previousAgentId=transfer.assignedAgent;
+      const wasPending=transfer.status==='PENDING_APPROVAL';
       transfer.assignedAgent=agentId;
       transfer.assignedAt=new Date();
-      if(['PENDING_APPROVAL','APPROVED'].includes(transfer.status)){
+      if(transfer.status==='APPROVED'){
         transfer.status='ASSIGNED';
       }
       await transfer.save({session});
-      const notifications=[{user:agentId,title:'New transfer assigned',message:`Transfer ${transfer.reference} has been assigned to you and is ready for your confirmation.`,type:'TRANSFER'}];
+      const notifications=[{
+        user:agentId,
+        title:wasPending?'Transfer assigned':'New transfer assigned',
+        message:wasPending
+          ? `Transfer ${transfer.reference} is assigned to you and awaits administrator approval.`
+          : `Transfer ${transfer.reference} has been assigned to you and is ready for your confirmation.`,
+        type:'TRANSFER'
+      }];
       if(previousAgentId)notifications.push({user:previousAgentId,title:'Transfer reassigned',message:`Transfer ${transfer.reference} has been reassigned to another agent. It is no longer assigned to you.`,type:'TRANSFER'});
       await Notification.create(notifications,{session,ordered:true});
       await audit(req,'TRANSFER_ASSIGNED','Transfer',transfer.id,before,{status:transfer.status,assignedAgent:agentId},null,session);

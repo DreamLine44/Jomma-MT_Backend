@@ -17,7 +17,7 @@ module.exports=(err,req,res,next)=>{
  if(err instanceof SyntaxError && err.status===400 && 'body' in err){status=400;message='Request body contains invalid JSON.';code='INVALID_JSON';}
  if(err.message==='Origin not allowed by CORS.'){status=403;message='This origin is not allowed.';code='CORS_ORIGIN_DENIED';}
  if(status>=500){
-  if(!err.isOperational)code='INTERNAL_ERROR';
+  if(!err.isOperational&&code!=='DATABASE_UNAVAILABLE')code='INTERNAL_ERROR';
   console.error(JSON.stringify({event:'api_error',requestId:req.requestId,method:req.method,path:req.path,errorName:err.name||'Error',errorCode:typeof err.code==='string'||typeof err.code==='number'?err.code:'INTERNAL_ERROR'}));
   if(process.env.NODE_ENV!=='production'&&err.stack)console.error(err.stack);
  }

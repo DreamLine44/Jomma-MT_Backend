@@ -562,7 +562,7 @@ paths:
         '409': { description: Transfer is not pending or the approver created it }
   /transfers/{id}/assign:
     post:
-      summary: Admin assigns or reassigns an agent only before confirmation, releases any previous reservation, reserves the new agent balance, and makes the transfer available for agent confirmation
+      summary: Admin assigns or reassigns an agent only before confirmation, releases any previous reservation, and reserves the new agent balance; pending transfers remain pending until approval, while approved transfers become assigned
       parameters:
         - in: path
           name: id

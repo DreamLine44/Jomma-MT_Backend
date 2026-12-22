@@ -172,7 +172,29 @@ test('admin approval is rejected until a payout agent is assigned', async t => {
   assert.equal(transfer.status, 'PENDING_APPROVAL');
 });
 
-test('assignment reserves agent funds and makes the transfer available for agent confirmation', async t => {
+test('admin approval makes an assigned pending transfer available for agent confirmation', async t => {
+  mockTransaction(t);
+  const transfer = makeTransfer({ assignedAgent: agentId });
+  const wallet = { reservedMinor: 1000 };
+  t.mock.method(Transfer, 'findOne', mockTransferQuery(transfer));
+  t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  t.mock.method(Notification, 'create', async () => []);
+  t.mock.method(AuditLog, 'create', async () => []);
+  const controller = transferController({});
+
+  const response = await invoke(controller.approveTransfer, {
+    params: { id: transferId },
+    user: { _id: adminId, role: 'ADMIN' },
+    ip: '127.0.0.1'
+  });
+
+  assert.equal(response.data.status, 'ASSIGNED');
+  assert.ok(transfer.approvedAt instanceof Date);
+  assert.equal(String(transfer.approvedBy), adminId.toString());
+});
+
+test('assignment reserves agent funds while the transfer still awaits administrator approval', async t => {
   mockTransaction(t);
   const transfer = makeTransfer();
   const wallet = {
@@ -187,7 +209,8 @@ test('assignment reserves agent funds and makes the transfer available for agent
   t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
   t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
   t.mock.method(LedgerEntry, 'create', async () => []);
-  t.mock.method(Notification, 'create', async () => []);
+  let notification;
+  t.mock.method(Notification, 'create', async rows => { notification = rows[0]; });
   t.mock.method(AuditLog, 'create', async () => []);
   const controller = transferController({});
 
@@ -198,11 +221,39 @@ test('assignment reserves agent funds and makes the transfer available for agent
     ip: '127.0.0.1'
   });
 
-  assert.equal(response.data.status, 'ASSIGNED');
+  assert.equal(response.data.status, 'PENDING_APPROVAL');
   assert.equal(String(transfer.assignedAgent), agentId.toString());
   assert.equal(wallet.availableMinor, 4000);
   assert.equal(wallet.reservedMinor, 1000);
   assert.equal(wallet.version, 1);
+  assert.equal(notification.title, 'Transfer assigned');
+  assert.match(notification.message, /awaits administrator approval/i);
+});
+
+test('reconfirming the same agent keeps a pending transfer awaiting administrator approval', async t => {
+  mockTransaction(t);
+  const transfer = makeTransfer({ assignedAgent: agentId });
+  const wallet = { reservedMinor: 1000 };
+  const query = { session: async () => ({ _id: agentId }) };
+  t.mock.method(Transfer, 'findById', mockTransferQuery(transfer, 'findById'));
+  t.mock.method(User, 'findOne', () => query);
+  t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  let notification;
+  t.mock.method(Notification, 'create', async rows => { notification = rows[0]; });
+  t.mock.method(AuditLog, 'create', async () => []);
+  const controller = transferController({});
+
+  const response = await invoke(controller.assignTransfer, {
+    params: { id: transferId },
+    body: { agentId: agentId.toString() },
+    user: { _id: adminId, role: 'ADMIN' },
+    ip: '127.0.0.1'
+  });
+
+  assert.equal(response.data.status, 'PENDING_APPROVAL');
+  assert.equal(notification.title, 'Transfer assigned');
+  assert.match(notification.message, /awaits administrator approval/i);
 });
 
 test('agent assignment rejects insufficient available balance without changing transfer or wallet', async t => {

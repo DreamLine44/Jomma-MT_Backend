@@ -170,7 +170,7 @@ test('requires exact HTTPS frontend origins in production', () => {
   };
 
   withEnv(required, () => {
-    assert.throws(loadEnv, /CORS_ORIGINS must include the HTTPS frontend origin/);
+    assert.deepEqual(loadEnv().corsOrigins, ['https://jmma-mt-frontend.vercel.app']);
   });
   withEnv({ ...required, CORS_ORIGINS: 'http://localhost:5173' }, () => {
     assert.throws(loadEnv, /CORS_ORIGINS must use HTTPS in production/);
@@ -179,6 +179,6 @@ test('requires exact HTTPS frontend origins in production', () => {
     assert.throws(loadEnv, /exact HTTP\(S\) origins without paths/);
   });
   withEnv({ ...required, CORS_ORIGINS: 'https://app.example.com, https://app.example.com' }, () => {
-    assert.deepEqual(loadEnv().corsOrigins, ['https://app.example.com']);
+    assert.deepEqual(loadEnv().corsOrigins, ['https://app.example.com', 'https://jmma-mt-frontend.vercel.app']);
   });
 });
