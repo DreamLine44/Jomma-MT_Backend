@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Readable, Writable } = require('node:stream');
 const LedgerEntry = require('../../src/models/LedgerEntry');
+const WalletAdjustment = require('../../src/models/WalletAdjustment');
 const WalletFunding = require('../../src/models/WalletFunding');
 const walletController = require('../../src/controllers/walletController');
 
@@ -33,6 +34,11 @@ test('exports a sorted statement from the latest confirmed admin funding with a 
     fundingFilter = filter;
     return fundingQuery;
   });
+  t.mock.method(WalletAdjustment, 'findOne', () => ({
+    sort() { return this; },
+    select() { return this; },
+    lean: async () => null
+  }));
 
   const aggregateCalls = [];
   t.mock.method(LedgerEntry, 'aggregate', pipeline => {
@@ -97,12 +103,46 @@ test('requires a confirmed deposit to export a since-last-funding statement', as
     select() { return this; },
     lean: async () => null
   }));
+  t.mock.method(WalletAdjustment, 'findOne', () => ({
+    sort() { return this; },
+    select() { return this; },
+    lean: async () => null
+  }));
   const aggregate = t.mock.method(LedgerEntry, 'aggregate', () => assert.fail('No ledger query should run without a deposit.'));
   await assert.rejects(walletController({}).exportWalletStatement({
     user: { role: 'AGENT', _id: 'agent-id' },
     query: { currency: 'GMD', sinceLastFunding: 'true' }
   }, {}, error => { throw error; }), error => error.code === 'WALLET_FUNDING_NOT_FOUND');
   assert.equal(aggregate.mock.calls.length, 0);
+});
+
+test('starts the funding cycle at the latest administrator wallet credit', async t => {
+  t.mock.method(WalletFunding, 'findOne', () => ({
+    sort() { return this; },
+    select() { return this; },
+    lean: async () => ({ confirmedAt: new Date('2026-03-10T12:00:00.000Z') })
+  }));
+  t.mock.method(WalletAdjustment, 'findOne', () => ({
+    sort() { return this; },
+    select() { return this; },
+    lean: async () => ({ createdAt: new Date('2026-03-12T12:00:00.000Z') })
+  }));
+  const aggregateCalls = [];
+  t.mock.method(LedgerEntry, 'aggregate', pipeline => {
+    aggregateCalls.push(pipeline);
+    if (pipeline.some(stage => stage.$sort)) return { cursor: () => Readable.from([]) };
+    if (pipeline[0].$match.createdAt?.$lt) return Promise.resolve([{ creditMinor: 600, debitMinor: 0 }]);
+    return Promise.resolve([{ count: 0, netChangeMinor: 0, fundingMinor: 0, adjustmentNetMinor: 0, paidOutMinor: 0 }]);
+  });
+  const { response } = createResponse();
+
+  await walletController({}).exportWalletStatement({
+    user: { role: 'AGENT', _id: 'agent-id' },
+    query: { currency: 'GMD', sinceLastFunding: 'true' }
+  }, response, error => { throw error; });
+
+  const periodFilter = aggregateCalls.find(pipeline => pipeline[0].$match.createdAt?.$gte)?.[0].$match;
+  assert.equal(periodFilter.createdAt.$gte.toISOString(), '2026-03-12T12:00:00.000Z');
 });
 
 test('rejects invalid statement currency and malformed date ranges', async t => {

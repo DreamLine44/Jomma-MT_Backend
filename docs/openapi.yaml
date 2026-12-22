@@ -228,6 +228,34 @@ paths:
       summary: Get the authenticated agent's wallet balances
       responses:
         '200': { description: Wallet balances }
+  /wallets/mine/statement:
+    get:
+      summary: Download the authenticated agent's wallet statement as CSV
+      description: Supports custom date ranges or a cycle beginning with the agent's latest confirmed administrator funding or wallet credit. Running balances include available and reserved funds, excluding amounts already paid out.
+      parameters:
+        - in: query
+          name: currency
+          required: true
+          schema: { type: string, enum: [EUR, GBP, GMD] }
+        - in: query
+          name: sinceLastFunding
+          schema: { type: boolean }
+        - in: query
+          name: fromDate
+          schema: { type: string, format: date }
+        - in: query
+          name: toDate
+          schema: { type: string, format: date }
+        - in: query
+          name: sortOrder
+          schema: { type: string, enum: [asc, desc], default: desc }
+      responses:
+        '200':
+          description: Wallet statement CSV
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '404': { description: The wallet has no confirmed funding for the requested funding cycle }
   /wallets/fundings:
     post:
       summary: Create a pending agent wallet funding record
@@ -475,6 +503,39 @@ paths:
           schema: { type: string }
       responses:
         '200': { description: Wallet summary }
+  /wallets/agents/{agentId}/statement:
+    get:
+      summary: Download an account wallet statement as CSV
+      description: Super Admins can inspect any account. Admins require WALLETS_READ and may inspect agents or their own account. The last-funding cycle begins at the latest confirmed deposit or administrator credit.
+      parameters:
+        - in: path
+          name: agentId
+          required: true
+          schema: { type: string }
+        - in: query
+          name: currency
+          required: true
+          schema: { type: string, enum: [EUR, GBP, GMD] }
+        - in: query
+          name: sinceLastFunding
+          schema: { type: boolean }
+        - in: query
+          name: fromDate
+          schema: { type: string, format: date }
+        - in: query
+          name: toDate
+          schema: { type: string, format: date }
+        - in: query
+          name: sortOrder
+          schema: { type: string, enum: [asc, desc], default: desc }
+      responses:
+        '200':
+          description: Wallet statement CSV
+          content:
+            text/csv:
+              schema: { type: string, format: binary }
+        '403': { description: The administrator does not have WALLETS_READ permission }
+        '404': { description: Wallet account not found or no confirmed funding exists for the selected cycle }
   /wallets/agents/{agentId}/adjustments:
     get:
       summary: List an account's immutable wallet adjustment history

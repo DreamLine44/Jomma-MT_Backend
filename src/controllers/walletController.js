@@ -232,14 +232,21 @@ module.exports = (config) => ({
 
     let cycleStart;
     if (sinceLastFunding) {
-      const latestFunding = await WalletFunding.findOne({ agent: agentId, currency, status: 'CONFIRMED' })
-        .sort({ confirmedAt: -1, _id: -1 })
-        .select('confirmedAt')
-        .lean();
-      if (!latestFunding?.confirmedAt) {
-        throw new AppError('No confirmed admin funding exists for this wallet yet.', 404, 'WALLET_FUNDING_NOT_FOUND');
+      const [latestFunding, latestAdminCredit] = await Promise.all([
+        WalletFunding.findOne({ agent: agentId, currency, status: 'CONFIRMED' })
+          .sort({ confirmedAt: -1, _id: -1 })
+          .select('confirmedAt')
+          .lean(),
+        WalletAdjustment.findOne({ agent: agentId, currency, direction: 'CREDIT' })
+          .sort({ createdAt: -1, _id: -1 })
+          .select('createdAt')
+          .lean()
+      ]);
+      const creditDates = [latestFunding?.confirmedAt, latestAdminCredit?.createdAt].filter(Boolean);
+      if (!creditDates.length) {
+        throw new AppError('No confirmed admin funding or wallet credit exists for this wallet yet.', 404, 'WALLET_FUNDING_NOT_FOUND');
       }
-      cycleStart = latestFunding.confirmedAt;
+      cycleStart = new Date(Math.max(...creditDates.map(value => new Date(value).getTime())));
     }
 
     const start = cycleStart || fromDate;
