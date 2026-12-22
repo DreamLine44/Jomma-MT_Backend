@@ -34,6 +34,22 @@ test('creates an Express app with liveness and request-id responses', async () =
   assert.match(response.headers['x-request-id'], /^[A-Za-z0-9._-]{1,128}$/);
 });
 
+test('enforces the configured general API request limit', async () => {
+  const app = createApp({
+    nodeEnv: 'test',
+    corsOrigins: [],
+    loginRateLimit: 10,
+    apiRateLimit: 2,
+    rateLimitStoreFactory: () => new rateLimit.MemoryStore()
+  });
+  const responses = [];
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    responses.push(await request(app).get('/api/not-found'));
+  }
+
+  assert.deepEqual(responses.map(response => response.status), [404, 404, 429]);
+});
+
 test('uses the configured production proxy-hop count', () => {
   const app = createApp({
     nodeEnv: 'production',

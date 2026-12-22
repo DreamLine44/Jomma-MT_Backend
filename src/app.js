@@ -59,7 +59,7 @@ function createApp(config) {
   }
 
   const rateLimitWindowMs = 15 * 60 * 1000;
-  app.use('/api', createRateLimiter(config, 'api', { windowMs: rateLimitWindowMs, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
+  app.use('/api', createRateLimiter(config, 'api', { windowMs: rateLimitWindowMs, limit: config.apiRateLimit || 3000, standardHeaders: 'draft-7', legacyHeaders: false }));
   app.use('/api/v1/auth/register', createRateLimiter(config, 'register', { windowMs: rateLimitWindowMs, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false }));
   app.use('/api/v1/auth/login', createRateLimiter(config, 'login', { windowMs: rateLimitWindowMs, limit: config.loginRateLimit, standardHeaders: 'draft-7', legacyHeaders: false }));
   app.use('/api/v1/auth/two-factor/verify', createRateLimiter(config, 'two-factor-verify', { windowMs: rateLimitWindowMs, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }));

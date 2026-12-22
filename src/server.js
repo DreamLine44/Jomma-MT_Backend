@@ -5,7 +5,7 @@ const { loadEnvironmentFiles } = require('./config/loadEnvironment');
 const { connectDatabase } = require('./config/database');
 const { createApp } = require('./app');
 const { ensureEnvironmentSuperAdmin } = require('./services/bootstrapAdmin');
-const realtime = require('./services/realtimeOptional');
+const realtimeOptional = require('./services/realtimeOptional');
 
 loadEnvironmentFiles();
 async function start() {
@@ -13,7 +13,7 @@ async function start() {
   await connectDatabase(config.mongoUri);
   await ensureEnvironmentSuperAdmin(config);
   const httpServer = http.createServer(createApp(config));
-  const io = realtime.configureRealtime(httpServer, config);
+  const io = realtimeOptional.configureRealtime(httpServer, config);
   const server = httpServer.listen(config.port, () => console.log(`API listening on port ${config.port}`));
   server.on('error', (error) => {
     console.error('HTTP server failed:', error.message);
