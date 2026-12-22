@@ -252,7 +252,7 @@ module.exports = (config) => ({
       .lean()
       .cursor();
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename=Jomma-MT-${scope === 'receipts' ? 'receipts' : 'transactions'}.csv`);
+    res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-${scope === 'receipts' ? 'receipts' : 'transactions'}.csv`);
     res.setHeader('Cache-Control', 'private, no-store');
     await pipeline(Readable.from(transferCsvRows(cursor)), res);
   }),
@@ -271,7 +271,7 @@ module.exports = (config) => ({
     const businessBranding = await getBusinessBranding(config);
     const zip = new yazl.ZipFile();
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename=Jomma-MT-receipts.zip');
+    res.setHeader('Content-Disposition', 'attachment; filename=JT-Transfer-receipts.zip');
     res.setHeader('Cache-Control', 'private, no-store');
     const responseDone = pipeline(zip.outputStream, res);
 
@@ -339,7 +339,7 @@ module.exports = (config) => ({
     const pdf = buildReceiptPdf(row, await getBusinessBranding(config), { language: getReceiptLanguage(req) });
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader('Content-Disposition', `attachment; filename=Jomma-MT-${row.reference}.pdf`);
+    res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-${row.reference}.pdf`);
     res.setHeader('Content-Length', pdf.length);
     res.send(pdf);
   }),
@@ -354,12 +354,34 @@ module.exports = (config) => ({
     const pdf = buildReceiptPdf(row, await getBusinessBranding(config), { language: getReceiptLanguage(req) });
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader('Content-Disposition', `attachment; filename=Jomma-MT-${row.reference}.pdf`);
+    res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-${row.reference}.pdf`);
     res.setHeader('Content-Length', pdf.length);
     res.send(pdf);
   }),
-  approveTransfer: asyncHandler(async(req,res)=>{const row=await withTransaction(async s=>{const x=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL',createdBy:{$ne:req.user._id}},{$set:{status:'APPROVED',approvedBy:req.user._id,approvedAt:new Date()}},{new:true,session:s});if(!x)throw new AppError('Transfer is not awaiting approval or was created by this administrator.',409,'TRANSFER_APPROVAL_NOT_ALLOWED');await audit(req,'TRANSFER_APPROVED','Transfer',x.id,{status:'PENDING_APPROVAL'},{status:'APPROVED'},null,s);const notifyIds=[x.sender,x.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer approved',message:`Transfer ${x.reference} has been approved.`,type:'TRANSFER'})),{session:s});return x;});res.json({success:true,data:row});}),
-  rejectTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A rejection reason of 5–500 characters is required.');const row=await withTransaction(async session=>{const record=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL',createdBy:{$ne:req.user._id}},{$set:{status:'REJECTED',rejectedReason:reason}},{new:true,session});if(!record)throw new AppError('Transfer is not awaiting rejection or was created by this administrator.',409,'TRANSFER_REJECTION_NOT_ALLOWED');await audit(req,'TRANSFER_REJECTED','Transfer',record.id,{status:'PENDING_APPROVAL'},{status:'REJECTED'},reason,session);const notifyIds=[record.sender,record.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer rejected',message:`Transfer ${record.reference} was rejected. Reason: ${reason}`,type:'TRANSFER'})),{session});return record;});res.json({success:true,data:row});}),
+  approveTransfer: asyncHandler(async(req,res)=>{
+    const row=await withTransaction(async session=>{
+      const transfer=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL',createdBy:{$ne:req.user._id}},{$set:{status:'APPROVED',approvedBy:req.user._id,approvedAt:new Date()}},{new:true,session});
+      if(!transfer)throw new AppError('Transfer is not awaiting approval or was created by this administrator.',409,'TRANSFER_APPROVAL_NOT_ALLOWED');
+      await audit(req,'TRANSFER_APPROVED','Transfer',transfer.id,{status:'PENDING_APPROVAL'},{status:'APPROVED'},null,session);
+      const notifyIds=[transfer.sender,transfer.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
+      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer approved',message:`Transfer ${transfer.reference} has been approved.`,type:'TRANSFER'})),{session,ordered:true});
+      return transfer;
+    });
+    res.json({success:true,data:row});
+  }),
+  rejectTransfer: asyncHandler(async(req,res)=>{
+    const reason=String(req.body.reason||'').trim();
+    if(reason.length<5||reason.length>500)throw new AppError('A rejection reason of 5–500 characters is required.');
+    const row=await withTransaction(async session=>{
+      const record=await Transfer.findOneAndUpdate({_id:req.params.id,status:'PENDING_APPROVAL',createdBy:{$ne:req.user._id}},{$set:{status:'REJECTED',rejectedReason:reason}},{new:true,session});
+      if(!record)throw new AppError('Transfer is not awaiting rejection or was created by this administrator.',409,'TRANSFER_REJECTION_NOT_ALLOWED');
+      await audit(req,'TRANSFER_REJECTED','Transfer',record.id,{status:'PENDING_APPROVAL'},{status:'REJECTED'},reason,session);
+      const notifyIds=[record.sender,record.sourceAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
+      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer rejected',message:`Transfer ${record.reference} was rejected. Reason: ${reason}`,type:'TRANSFER'})),{session,ordered:true});
+      return record;
+    });
+    res.json({success:true,data:row});
+  }),
   assignTransfer: asyncHandler(async(req,res)=>{const {agentId}=req.body;if(!isValidObjectId(agentId))throw new AppError('A valid agentId is required.');const row=await withTransaction(async s=>{const t=await Transfer.findById(req.params.id).session(s);if(!t||!['APPROVED','ASSIGNED'].includes(t.status))throw new AppError('Only approved or assigned transfers can be assigned or reassigned.',409);const agent=await User.findOne({_id:agentId,role:'AGENT',status:'ACTIVE'}).session(s);if(!agent)throw new AppError('An active agent account is required.',404);if(String(t.assignedAgent||'')===String(agentId))return t;const agentLock=await User.updateOne({_id:agentId,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session:s});if(agentLock.modifiedCount!==1)throw new AppError('The selected agent is no longer active.',409);
   if(t.assignedAgent){const oldAgentLock=await User.updateOne({_id:t.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session:s});if(oldAgentLock.modifiedCount!==1)throw new AppError('Previously assigned agent account could not be locked for reassignment.',409);const old=await Wallet.findOne({agent:t.assignedAgent,currency:t.payoutCurrency}).session(s);if(!old||old.reservedMinor<t.payoutAmountMinor||old.availableMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor)throw new AppError('Existing reservation is inconsistent or the released balance would exceed the supported limit; contact a super administrator.',409);old.reservedMinor-=t.payoutAmountMinor;old.availableMinor+=t.payoutAmountMinor;old.version++;await old.save({session:s});const tx=`REL-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:t.assignedAgent,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:t.assignedAgent,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id}], session: s });}
   const wallet=await Wallet.findOne({agent:agentId,currency:t.payoutCurrency}).session(s);if(!wallet||wallet.availableMinor<t.payoutAmountMinor)throw new AppError('Agent has insufficient available balance.',409,'INSUFFICIENT_FUNDS');if(wallet.reservedMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor)throw new AppError('The resulting reserved balance would exceed the supported limit.',409);wallet.availableMinor-=t.payoutAmountMinor;wallet.reservedMinor+=t.payoutAmountMinor;wallet.version++;await wallet.save({session:s});const tx=`RSV-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:agentId,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'TRANSFER_RESERVATION',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:agentId,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'TRANSFER_RESERVATION',reference:t.reference,createdBy:req.user._id}], session: s });const before={status:t.status,assignedAgent:t.assignedAgent};t.assignedAgent=agentId;t.status='ASSIGNED';t.assignedAt=new Date();await t.save({session:s});await Notification.create([{user:agentId,title:'New transfer assigned',message:`Transfer ${t.reference} has been assigned to you.`,type:'TRANSFER'}], { session: s });await audit(req,'TRANSFER_ASSIGNED','Transfer',t.id,before,{status:t.status,assignedAgent:agentId},null,s);return t;});res.json({success:true,data:row});}),

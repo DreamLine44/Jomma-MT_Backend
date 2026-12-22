@@ -57,7 +57,25 @@ function loadEnv() {
   if (hasResendDelivery && !isValidEmail(passwordResetFromEmail)) {
     throw new Error('PASSWORD_RESET_FROM_EMAIL must be a valid email address.');
   }
-  return { port, mongoUri: process.env.MONGODB_URI, accessSecret: process.env.JWT_ACCESS_SECRET, refreshSecret: process.env.JWT_REFRESH_SECRET, accessMinutes, refreshDays, bcryptRounds, loginRateLimit, rateMaxAgeHours, passwordResetWebhookUrl: passwordResetWebhookUrl || null, resendApiKey: resendApiKey || null, passwordResetFromEmail: passwordResetFromEmail || null, corsOrigins, businessName: process.env.BUSINESS_NAME || 'Jomma-MT', businessPhone: process.env.BUSINESS_PHONE || '', businessAddress: process.env.BUSINESS_ADDRESS || '', nodeEnv };
+  return {
+    port: Number(process.env.PORT || 5000),
+    mongoUri: process.env.MONGODB_URI,
+    accessSecret: process.env.JWT_ACCESS_SECRET,
+    refreshSecret: process.env.JWT_REFRESH_SECRET,
+    accessMinutes,
+    refreshDays,
+    bcryptRounds,
+    loginRateLimit,
+    rateMaxAgeHours,
+    passwordResetWebhookUrl: passwordResetWebhookUrl || null,
+    resendApiKey: resendApiKey || null,
+    passwordResetFromEmail: passwordResetFromEmail || null,
+    corsOrigins,
+    businessName: process.env.BUSINESS_NAME || 'JT Transfer',
+    businessPhone: process.env.BUSINESS_PHONE || '',
+    businessAddress: process.env.BUSINESS_ADDRESS || '',
+    nodeEnv
+  };
 }
 
 module.exports = { loadEnv };

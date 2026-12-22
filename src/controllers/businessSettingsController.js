@@ -8,7 +8,7 @@ const { withTransaction } = require('../services/transactionService');
 
 function publicSettings(settings, config) {
   return {
-    businessName: settings?.businessName ?? config.businessName ?? 'Jomma-MT',
+    businessName: settings?.businessName ?? config.businessName ?? 'JT Transfer',
     businessAddress: settings?.businessAddress ?? config.businessAddress ?? '',
     businessPhone: settings?.businessPhone ?? config.businessPhone ?? '',
     updatedAt: settings?.updatedAt || null
@@ -55,7 +55,7 @@ const createBusinessSettingsController = config => ({
           businessPhone: current.businessPhone
         }
         : {
-          businessName: config.businessName || 'Jomma-MT',
+          businessName: config.businessName || 'JT Transfer',
           businessAddress: config.businessAddress || '',
           businessPhone: config.businessPhone || ''
         };

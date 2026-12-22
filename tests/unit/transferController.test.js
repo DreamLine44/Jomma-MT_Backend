@@ -191,7 +191,7 @@ test('CSV export uses scoped, filtered, sorted records and protects spreadsheet 
   assert.equal(filter.createdAt.$lt.toISOString(), '2026-02-01T00:00:00.000Z');
   assert.deepEqual(sort, { sourceAmountMinor: 1, _id: 1 });
   assert.match(headers['content-type'], /^text\/csv/);
-  assert.equal(headers['content-disposition'], 'attachment; filename=Jomma-MT-receipts.csv');
+  assert.equal(headers['content-disposition'], 'attachment; filename=JT-Transfer-receipts.csv');
   assert.match(output, /TRF-TEST-1/);
   assert.match(output, /"'=1\+1"/);
   assert.match(output, /"12\.34","EUR","56\.78","GMD"/);

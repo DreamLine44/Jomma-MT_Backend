@@ -11,13 +11,13 @@ const { withTransaction } = require('../services/transactionService');
 function passwordResetEmail(token, language) {
   if (language === 'es') {
     return {
-      subject: 'Restablece tu contraseña de Jomma-MT',
-      text: `Has solicitado restablecer la contraseña de tu cuenta de Jomma-MT.\n\nTu código de restablecimiento es:\n${token}\n\nEl código vence en 30 minutos y solo se puede usar una vez. Vuelve a Jomma-MT, selecciona «¿Olvidaste tu contraseña?» e introduce el código y tu nueva contraseña.\n\nSi no solicitaste este cambio, puedes ignorar este mensaje.`
+      subject: 'Restablece tu contraseña de JT Transfer',
+      text: `Has solicitado restablecer la contraseña de tu cuenta de JT Transfer.\n\nTu código de restablecimiento es:\n${token}\n\nEl código vence en 30 minutos y solo se puede usar una vez. Vuelve a JT Transfer, selecciona «¿Olvidaste tu contraseña?» e introduce el código y tu nueva contraseña.\n\nSi no solicitaste este cambio, puedes ignorar este mensaje.`
     };
   }
   return {
-    subject: 'Reset your Jomma-MT password',
-    text: `You requested a password reset for your Jomma-MT account.\n\nYour password reset code is:\n${token}\n\nThis code expires in 30 minutes and can only be used once. Return to Jomma-MT, choose “Forgot password?”, then enter this code and your new password.\n\nIf you did not request this, you can ignore this email.`
+    subject: 'Reset your JT Transfer password',
+    text: `You requested a password reset for your JT Transfer account.\n\nYour password reset code is:\n${token}\n\nThis code expires in 30 minutes and can only be used once. Return to JT Transfer, choose “Forgot password?”, then enter this code and your new password.\n\nIf you did not request this, you can ignore this email.`
   };
 }
 
@@ -197,7 +197,7 @@ module.exports = (config) => ({
         passwordResetHash: digest,
         passwordResetExpiresAt: { $gt: new Date() },
         status: { $in: ['ACTIVE', 'PENDING'] }
-      }).select('+passwordHash +passwordResetHash +passwordResetExpiresAt').session(session);
+      }).select('+passwordHash +passwordResetHash +passwordResetExpiresAt +invitationAccepted').session(session);
       if (!current) {
         throw new AppError('Password reset token is invalid or expired.', 400, 'INVALID_RESET_TOKEN');
       }
@@ -207,8 +207,13 @@ module.exports = (config) => ({
       current.refreshTokenHash = undefined;
       current.refreshTokenExpiresAt = undefined;
       current.refreshTokenVersion++;
+      const activatedPendingAccount = current.status === 'PENDING' && current.invitationAccepted === true;
+      if (activatedPendingAccount) current.status = 'ACTIVE';
       await current.save({ session });
-      await audit({ authUser: current, ip: req.ip }, 'AUTH_PASSWORD_RESET_COMPLETED', 'User', current.id, null, { allSessionsRevoked: true }, null, session);
+      await audit({ authUser: current, ip: req.ip }, 'AUTH_PASSWORD_RESET_COMPLETED', 'User', current.id, null, {
+        allSessionsRevoked: true,
+        ...(activatedPendingAccount ? { accountActivated: true, status: 'ACTIVE' } : {})
+      }, null, session);
     });
     res.json({ success: true, message: 'Password reset. Please log in again.' });
   }),

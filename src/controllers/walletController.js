@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const Wallet = require('../models/Wallet');
 const WalletFunding = require('../models/WalletFunding');
 const WalletAdjustment = require('../models/WalletAdjustment');
+const LedgerEntry = require('../models/LedgerEntry');
 const User = require('../models/User');
 const Notification = require('../models/Notification');
 const AppError = require('../utils/AppError');
@@ -12,6 +13,8 @@ const audit = require('../services/auditService');
 const { postLedgerTransaction } = require('../services/ledgerService');
 const { withTransaction } = require('../services/transactionService');
 const {toMinorUnits,fromMinorUnits} = require('../utils/money');
+const { Readable } = require('node:stream');
+const { pipeline } = require('node:stream/promises');
 
 function formatWalletRows(wallets, pending, disputed, agentId) {
   return wallets.filter(wallet => !agentId || String(wallet.agent) === String(agentId)).map(wallet => {
@@ -64,13 +67,256 @@ async function summarize(agentId) {
   });
 }
 
+function parseDateFilter(value, label) {
+  if (value === undefined) return null;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new AppError(`Invalid ${label} date. Use YYYY-MM-DD.`);
+  }
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) {
+    throw new AppError(`Invalid ${label} date. Use YYYY-MM-DD.`);
+  }
+  return parsed;
+}
+
+function csvCell(value) {
+  let text = value === null || value === undefined ? '' : String(value);
+  if (/^[\s]*[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function formatMinorUnits(value) {
+  const amount = BigInt(value || 0);
+  const sign = amount < 0n ? '-' : '';
+  const absolute = amount < 0n ? -amount : amount;
+  return `${sign}${absolute / 100n}.${String(absolute % 100n).padStart(2, '0')}`;
+}
+
+function walletStatementEvents(filter) {
+  const sumAccount = (account, field) => ({
+    $sum: { $cond: [{ $eq: ['$account', account] }, `$${field}`, 0] }
+  });
+  return [
+    { $match: filter },
+    {
+      $group: {
+        _id: { transactionId: '$transactionId', reference: '$reference', entryType: '$entryType' },
+        createdAt: { $min: '$createdAt' },
+        note: { $max: '$note' },
+        availableDebitMinor: sumAccount('AGENT_WALLET_AVAILABLE', 'debitMinor'),
+        availableCreditMinor: sumAccount('AGENT_WALLET_AVAILABLE', 'creditMinor'),
+        reservedDebitMinor: sumAccount('AGENT_WALLET_RESERVED', 'debitMinor'),
+        reservedCreditMinor: sumAccount('AGENT_WALLET_RESERVED', 'creditMinor'),
+        paidOutCreditMinor: sumAccount('AGENT_WALLET_PAID_OUT', 'creditMinor')
+      }
+    },
+    {
+      $addFields: {
+        changeMinor: {
+          $subtract: [
+            { $add: ['$availableCreditMinor', '$reservedCreditMinor'] },
+            { $add: ['$availableDebitMinor', '$reservedDebitMinor', '$paidOutCreditMinor'] }
+          ]
+        }
+      }
+    }
+  ];
+}
+
+async function* walletStatementCsvRows(cursor, { currency, openingBalanceMinor, sortOrder, totals }) {
+  const opening = BigInt(openingBalanceMinor);
+  const closing = opening + BigInt(totals.netChangeMinor || 0);
+  yield '\uFEFFRecord type,Date,Reference,Activity,Amount,Currency,Balance change,Running balance,Note\r\n';
+  yield [
+    'SUMMARY', 'Opening balance', '', '', formatMinorUnits(opening), currency, '', '', ''
+  ].map(csvCell).join(',') + '\r\n';
+  yield [
+    'SUMMARY', 'Confirmed admin funding', '', '', formatMinorUnits(totals.fundingMinor), currency, '', '', ''
+  ].map(csvCell).join(',') + '\r\n';
+  yield [
+    'SUMMARY', 'Wallet adjustments (net)', '', '', formatMinorUnits(totals.adjustmentNetMinor), currency, '', '', ''
+  ].map(csvCell).join(',') + '\r\n';
+  yield [
+    'SUMMARY', 'Agent payouts', '', '', formatMinorUnits(totals.paidOutMinor), currency, '', '', ''
+  ].map(csvCell).join(',') + '\r\n';
+  yield [
+    'SUMMARY', 'Closing balance', '', '', formatMinorUnits(closing), currency, '', '', ''
+  ].map(csvCell).join(',') + '\r\n';
+  yield [
+    'SUMMARY', 'Activity records', '', '', totals.count || 0, '', '', '', ''
+  ].map(csvCell).join(',') + '\r\n\r\n';
+  let runningBalance = sortOrder === 'asc' ? opening : closing;
+  for await (const event of cursor) {
+    const change = BigInt(event.changeMinor || 0);
+    if (sortOrder === 'asc') runningBalance += change;
+    const type = event._id.entryType;
+    let activity = type;
+    let amount = 0;
+    if (type === 'WALLET_FUNDING') {
+      activity = 'Admin funding confirmed';
+      amount = (event.availableCreditMinor || 0) - (event.availableDebitMinor || 0);
+    } else if (type === 'WALLET_ADJUSTMENT') {
+      const adjustment = (event.availableCreditMinor || 0) - (event.availableDebitMinor || 0);
+      activity = adjustment >= 0 ? 'Wallet adjustment credit' : 'Wallet adjustment debit';
+      amount = Math.abs(adjustment);
+    } else if (type === 'CUSTOMER_PAYOUT') {
+      activity = 'Agent payout';
+      amount = event.paidOutCreditMinor;
+    } else if (type === 'TRANSFER_RESERVATION') {
+      activity = 'Transfer funds reserved';
+      amount = event.reservedCreditMinor;
+    } else if (type === 'RESERVATION_RELEASE') {
+      activity = 'Transfer reservation released';
+      amount = event.availableCreditMinor;
+    }
+    yield [
+      'ACTIVITY',
+      event.createdAt ? new Date(event.createdAt).toISOString() : '',
+      event._id.reference,
+      activity,
+      formatMinorUnits(amount),
+      currency,
+      formatMinorUnits(change),
+      formatMinorUnits(runningBalance),
+      event.note || ''
+    ].map(csvCell).join(',') + '\r\n';
+    if (sortOrder === 'desc') runningBalance -= change;
+  }
+}
+
 module.exports = (config) => ({
   getMyWallets: asyncHandler(async(req,res)=>res.json({success:true,data:await summarize(req.user._id)})),
-  getAgentWallets: asyncHandler(async(req,res)=>{const a=await User.findOne({_id:req.params.agentId,role:'AGENT'});if(!a)throw new AppError('Agent not found.',404);res.json({success:true,data:{agent:{id:a.id,name:a.name,email:a.email,status:a.status},wallets:await summarize(a._id)}});}),
+  getAgentWallets: asyncHandler(async (req, res) => {
+    const agentId = req.params.agentId;
+    const targetFilter = req.user.role === 'SUPER_ADMIN'
+      ? { _id: agentId }
+      : String(agentId) === String(req.user._id)
+        ? { _id: agentId, role: { $in: ['SUPER_ADMIN', 'ADMIN'] } }
+        : { _id: agentId, role: 'AGENT' };
+    const account = await User.findOne(targetFilter);
+    if (!account) throw new AppError('Wallet account not found.', 404);
+    res.json({
+      success: true,
+      data: {
+        agent: { id: account.id, name: account.name, email: account.email, status: account.status, role: account.role },
+        wallets: await summarize(account._id)
+      }
+    });
+  }),
+  exportWalletStatement: asyncHandler(async (req, res) => {
+    const isAgent = req.user.role === 'AGENT';
+    const agentId = isAgent ? req.user._id : req.params.agentId;
+    if (!isAgent && !isValidObjectId(agentId)) throw new AppError('A valid wallet account ID is required.');
+    const currency = req.query.currency;
+    if (!CURRENCIES.includes(currency)) throw new AppError('Choose a supported wallet currency.');
+    if (!isAgent) {
+      const targetFilter = req.user.role === 'SUPER_ADMIN'
+        ? { _id: agentId }
+        : String(agentId) === String(req.user._id)
+          ? { _id: agentId, role: { $in: ['SUPER_ADMIN', 'ADMIN'] } }
+          : { _id: agentId, role: 'AGENT' };
+      const account = await User.findOne(targetFilter).select('_id').lean();
+      if (!account) throw new AppError('Wallet account not found.', 404);
+    }
+
+    const sinceLastFunding = req.query.sinceLastFunding === 'true';
+    if (req.query.sinceLastFunding !== undefined && !['true', 'false'].includes(req.query.sinceLastFunding)) {
+      throw new AppError('Invalid since-last-funding filter.');
+    }
+    const fromDate = parseDateFilter(req.query.fromDate, 'start');
+    const toDate = parseDateFilter(req.query.toDate, 'end');
+    if (sinceLastFunding && (fromDate || toDate)) throw new AppError('Choose either a date range or the last funding cycle.');
+    if (fromDate && toDate && fromDate > toDate) throw new AppError('Start date must be on or before end date.');
+    const sortOrder = req.query.sortOrder === undefined ? 'desc' : req.query.sortOrder;
+    if (!['asc', 'desc'].includes(sortOrder)) throw new AppError('Sort order must be asc or desc.');
+
+    let cycleStart;
+    if (sinceLastFunding) {
+      const latestFunding = await WalletFunding.findOne({ agent: agentId, currency, status: 'CONFIRMED' })
+        .sort({ confirmedAt: -1, _id: -1 })
+        .select('confirmedAt')
+        .lean();
+      if (!latestFunding?.confirmedAt) {
+        throw new AppError('No confirmed admin funding exists for this wallet yet.', 404, 'WALLET_FUNDING_NOT_FOUND');
+      }
+      cycleStart = latestFunding.confirmedAt;
+    }
+
+    const start = cycleStart || fromDate;
+    const ledgerAccounts = ['AGENT_WALLET_AVAILABLE', 'AGENT_WALLET_RESERVED', 'AGENT_WALLET_PAID_OUT'];
+    const periodFilter = {
+      owner: agentId,
+      currency,
+      account: { $in: ledgerAccounts }
+    };
+    if (start || toDate) {
+      periodFilter.createdAt = {};
+      if (start) periodFilter.createdAt.$gte = start;
+      if (toDate) {
+        const endExclusive = new Date(toDate);
+        endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+        periodFilter.createdAt.$lt = endExclusive;
+      }
+    }
+    const openingFilter = {
+      owner: agentId,
+      currency,
+      account: { $in: ['AGENT_WALLET_AVAILABLE', 'AGENT_WALLET_RESERVED'] },
+      ...(start ? { createdAt: { $lt: start } } : {})
+    };
+    const [openingRows, summaryRows] = await Promise.all([
+      start ? LedgerEntry.aggregate([
+        { $match: openingFilter },
+        {
+          $group: {
+            _id: null,
+            creditMinor: { $sum: '$creditMinor' },
+            debitMinor: { $sum: '$debitMinor' }
+          }
+        }
+      ]) : Promise.resolve([]),
+      LedgerEntry.aggregate([
+        ...walletStatementEvents(periodFilter),
+        {
+          $group: {
+            _id: null,
+            count: { $sum: 1 },
+            netChangeMinor: { $sum: '$changeMinor' },
+            fundingMinor: {
+              $sum: { $cond: [{ $eq: ['$_id.entryType', 'WALLET_FUNDING'] }, '$availableCreditMinor', 0] }
+            },
+            adjustmentNetMinor: {
+              $sum: { $cond: [{ $eq: ['$_id.entryType', 'WALLET_ADJUSTMENT'] }, '$changeMinor', 0] }
+            },
+            paidOutMinor: {
+              $sum: { $cond: [{ $eq: ['$_id.entryType', 'CUSTOMER_PAYOUT'] }, '$paidOutCreditMinor', 0] }
+            }
+          }
+        }
+      ])
+    ]);
+    const openingBalanceMinor = (openingRows[0]?.creditMinor || 0) - (openingRows[0]?.debitMinor || 0);
+    const totals = summaryRows[0] || { count: 0, netChangeMinor: 0, fundingMinor: 0, adjustmentNetMinor: 0, paidOutMinor: 0 };
+    const cursor = LedgerEntry.aggregate([
+      ...walletStatementEvents(periodFilter),
+      { $sort: { createdAt: sortOrder === 'asc' ? 1 : -1, '_id.transactionId': sortOrder === 'asc' ? 1 : -1 } }
+    ]).cursor({ batchSize: 500 });
+    const filenameId = String(agentId);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-wallet-statement-${filenameId}-${currency}.csv`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    await pipeline(
+      Readable.from(walletStatementCsvRows(cursor, {
+        currency, openingBalanceMinor, sortOrder, totals
+      })),
+      res
+    );
+  }),
   getWalletSummary: asyncHandler(async (req, res) => {
     const data = await withTransaction(async session => {
-      const agents = await User.find({ role: 'AGENT' })
-        .select('name email phone status').sort({ name: 1 }).session(session);
+      const isSuperAdmin = req.user.role === 'SUPER_ADMIN';
+      const agents = await User.find(isSuperAdmin ? {} : { role: 'AGENT' })
+        .select('name email phone status role').sort({ name: 1 }).session(session);
       if (['SUPER_ADMIN', 'ADMIN'].includes(req.user.role) &&
         !agents.some(agent => String(agent._id) === String(req.user._id))) {
         agents.push(req.user);
@@ -98,7 +344,7 @@ module.exports = (config) => ({
       ]).session(session);
 
       return agents.map(agent => ({
-        agent: { id: agent.id, name: agent.name, email: agent.email, phone: agent.phone, status: agent.status },
+        agent: { id: agent.id, name: agent.name, email: agent.email, phone: agent.phone, status: agent.status, role: agent.role },
         wallets: formatWalletRows(wallets, pending, disputed, agent._id)
       }));
     });
@@ -209,14 +455,17 @@ module.exports = (config) => ({
         }
 
         const isOwnAccount = String(agentId) === String(req.user._id);
-        const targetFilter = isOwnAccount
-          ? { _id: agentId, role: { $in: ['SUPER_ADMIN', 'ADMIN'] }, status: 'ACTIVE' }
-          : { _id: agentId, role: 'AGENT', status: 'ACTIVE' };
+        const targetFilter = req.user.role === 'SUPER_ADMIN'
+          ? { _id: agentId }
+          : isOwnAccount
+            ? { _id: agentId, role: { $in: ['SUPER_ADMIN', 'ADMIN'] }, status: 'ACTIVE' }
+            : { _id: agentId, role: 'AGENT', status: 'ACTIVE' };
         const agentLock = await User.updateOne(targetFilter, { $inc: { financialActivityVersion: 1 } }, { session });
-        if (agentLock.modifiedCount !== 1) throw new AppError(isOwnAccount ? 'Your active administrator account could not be found.' : 'The selected agent is no longer active.', 409);
+        if (agentLock.modifiedCount !== 1) throw new AppError(req.user.role === 'SUPER_ADMIN' ? 'The selected account could not be found.' : isOwnAccount ? 'Your active administrator account could not be found.' : 'The selected agent is no longer active.', 409);
         let wallet = await Wallet.findOne({ agent: agentId, currency }).session(session);
         if (!wallet) wallet = (await Wallet.create([{ agent: agentId, currency }], { session, ordered: true }))[0];
 
+        const previousAvailableBalanceMinor = wallet.availableMinor;
         if (normalizedDirection === 'CREDIT') {
           const totalBalance = (wallet.availableMinor || 0) + (wallet.reservedMinor || 0);
           if (!Number.isSafeInteger(totalBalance) || totalBalance > Number.MAX_SAFE_INTEGER - amountMinor) throw new AppError('The adjusted wallet balance would exceed the supported limit.', 409);
@@ -249,7 +498,9 @@ module.exports = (config) => ({
           transactionId: reference, ...line, currency, entryType: 'WALLET_ADJUSTMENT',
           reference, createdBy: req.user._id, note: reason
         })), session });
-        await audit(req, 'WALLET_ADJUSTED', 'WalletAdjustment', record.id, null, {
+        await audit(req, 'WALLET_ADJUSTED', 'WalletAdjustment', record.id, {
+          availableBalanceMinor: previousAvailableBalanceMinor
+        }, {
           reference, agentId, currency, amountMinor, direction: normalizedDirection,
           availableBalanceMinor: wallet.availableMinor
         }, reason, session);

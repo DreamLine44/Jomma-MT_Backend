@@ -1,6 +1,6 @@
 openapi: 3.0.3
 info:
-  title: Jomma-MT API
+  title: JT Transfer API
   version: 1.7.0
   description: Backend API for transfer requests, agent wallets, funding confirmation, payouts, and audit records.
 servers:
@@ -466,7 +466,8 @@ paths:
 
   /wallets/agents/{agentId}:
     get:
-      summary: Get an agent wallet summary
+      summary: Get a wallet summary by account ID
+      description: Super Admins can inspect any account. Admins can inspect active agents and their own account.
       parameters:
         - in: path
           name: agentId
@@ -476,7 +477,7 @@ paths:
         '200': { description: Wallet summary }
   /wallets/agents/{agentId}/adjustments:
     get:
-      summary: List an agent's immutable wallet adjustment history
+      summary: List an account's immutable wallet adjustment history
       parameters:
         - in: path
           name: agentId
@@ -485,7 +486,8 @@ paths:
       responses:
         '200': { description: Adjustment history }
     post:
-      summary: Create a reasoned CREDIT or DEBIT adjustment to available wallet funds
+      summary: Record an audited CREDIT or DEBIT adjustment to available wallet funds
+      description: Super Admins can adjust any account. Admins can adjust active agent accounts and their own account. Adjustments create immutable records and balanced ledger entries; they do not overwrite financial history.
       parameters:
         - in: path
           name: agentId
@@ -512,9 +514,9 @@ paths:
         '409': { description: Insufficient balance or idempotency conflict }
   /wallets/summary:
     get:
-      summary: Get wallet summaries for all agents
+      summary: Get role-scoped wallet summaries
       responses:
-        '200': { description: Agent wallet summaries }
+        '200': { description: Super Admins receive all accounts; Admins receive agent accounts and their own wallet }
   /wallets/fundings/{id}/reopen:
     post:
       summary: Reopen a disputed funding for agent confirmation

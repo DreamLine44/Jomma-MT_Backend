@@ -2,7 +2,7 @@
   "name": "jomma-mt-backend",
   "version": "1.7.0",
   "private": true,
-  "description": "Jomma-MT remittance transfer and agent wallet management backend",
+  "description": "JT Transfer remittance transfer and agent wallet management backend",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",

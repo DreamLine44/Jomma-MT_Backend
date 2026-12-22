@@ -8,8 +8,10 @@ module.exports = (config) => {
   const controller = walletController(config);
 
   router.use(authenticate(config), requireApprovedAccount);
+  router.get('/mine/statement', allowRoles('AGENT'), controller.exportWalletStatement);
   router.get('/mine', allowRoles('AGENT'), controller.getMyWallets);
   router.get('/agents/:agentId', validateObjectId('agentId'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.getAgentWallets);
+  router.get('/agents/:agentId/statement', validateObjectId('agentId'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.exportWalletStatement);
   router.get('/agents/:agentId/adjustments', validateObjectId('agentId'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.listWalletAdjustments);
   router.post('/agents/:agentId/adjustments', requireApprovedAccount, validateObjectId('agentId'), allowRoles('SUPER_ADMIN', 'ADMIN'), controller.createWalletAdjustment);
   router.get('/summary', allowRoles('SUPER_ADMIN', 'ADMIN'), controller.getWalletSummary);

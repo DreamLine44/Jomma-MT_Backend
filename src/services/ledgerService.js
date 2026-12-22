@@ -7,7 +7,7 @@ const { validateLedgerLines } = require('../utils/ledger');
 async function postLedgerTransaction({ lines, session }) {
   if (!session) throw new Error('A MongoDB transaction session is required to post ledger entries.');
   validateLedgerLines(lines);
-  return LedgerEntry.create(lines, { session });
+  return LedgerEntry.create(lines, { session, ordered: true });
 }
 
 module.exports = { postLedgerTransaction };

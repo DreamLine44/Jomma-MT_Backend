@@ -174,24 +174,24 @@ test('administrator credit adjustment creates a missing wallet and posts ledger 
   assert.equal(wallet.version, 1);
 });
 
-test('wallet summary repairs missing currency wallets for every agent', async t => {
+test('Super Admin wallet summary includes every account and repairs missing currency wallets', async t => {
   mockTransaction(t);
   const actorId = '507f191e810c19729de860ea';
-  const agent = {
-    _id: '507f191e810c19729de860eb',
-    id: '507f191e810c19729de860eb',
-    name: 'Legacy Agent',
-    email: 'legacy@example.com',
-    phone: '',
-    status: 'ACTIVE'
-  };
-  t.mock.method(User, 'find', () => ({
+  const agent = { _id: '507f191e810c19729de860eb', id: '507f191e810c19729de860eb', name: 'Legacy Agent', email: 'legacy@example.com', phone: '', status: 'ACTIVE', role: 'AGENT' };
+  const otherAdmin = { _id: '507f191e810c19729de860ec', id: '507f191e810c19729de860ec', name: 'Other Admin', email: 'admin@example.com', phone: '', status: 'ACTIVE', role: 'ADMIN' };
+  const customer = { _id: '507f191e810c19729de860ed', id: '507f191e810c19729de860ed', name: 'Customer', email: 'customer@example.com', phone: '', status: 'PENDING', role: 'CUSTOMER' };
+  const superAdmin = { _id: actorId, id: actorId, name: 'Super Admin', email: 'super@example.com', phone: '', status: 'ACTIVE', role: 'SUPER_ADMIN' };
+  let userFilter;
+  t.mock.method(User, 'find', filter => {
+    userFilter = filter;
+    return {
     select: () => ({
       sort: () => ({
-        session: async () => [agent]
+        session: async () => [agent, otherAdmin, customer, superAdmin]
       })
     })
-  }));
+    };
+  });
   let walletFindCalls = 0;
   t.mock.method(Wallet, 'find', () => {
     walletFindCalls += 1;
@@ -209,7 +209,7 @@ test('wallet summary repairs missing currency wallets for every agent', async t 
         session: async () => walletFindCalls === 1
           ? []
           : ['EUR', 'GBP', 'GMD'].flatMap(currency =>
-            [agent._id, actorId].map(owner => ({
+            [agent._id, otherAdmin._id, customer._id, actorId].map(owner => ({
               agent: owner,
               currency,
               availableMinor: 0,
@@ -231,16 +231,62 @@ test('wallet summary repairs missing currency wallets for every agent', async t 
 
   let response;
   await walletController({}).getWalletSummary({
-    user: { _id: actorId, id: actorId, name: 'Super Admin', email: 'super@example.com', role: 'SUPER_ADMIN', status: 'ACTIVE' }
+    user: superAdmin
   }, {
     json: body => { response = body; }
   }, error => { throw error; });
 
   assert.equal(response.success, true);
-  assert.deepEqual(createDocuments.map(row => row.currency), ['EUR', 'GBP', 'GMD', 'EUR', 'GBP', 'GMD']);
-  assert.equal(response.data.length, 2);
-  assert.equal(response.data[0].wallets.length, 3);
-  assert.equal(response.data[1].wallets.length, 3);
+  assert.deepEqual(userFilter, {});
+  assert.equal(createDocuments.length, 12);
+  assert.equal(response.data.length, 4);
+  assert.deepEqual(response.data.map(row => row.agent.role), ['AGENT', 'ADMIN', 'CUSTOMER', 'SUPER_ADMIN']);
+  assert.ok(response.data.every(row => row.wallets.length === 3));
+});
+
+test('Super Admin can retrieve another administrator wallet by account ID', async t => {
+  mockTransaction(t);
+  const targetId = '507f191e810c19729de860eb';
+  const account = {
+    _id: targetId,
+    id: targetId,
+    name: 'Other Admin',
+    email: 'admin@example.com',
+    status: 'ACTIVE',
+    role: 'ADMIN'
+  };
+  let targetFilter;
+  t.mock.method(User, 'findOne', async filter => {
+    targetFilter = filter;
+    return account;
+  });
+  t.mock.method(Wallet, 'find', () => ({
+    sort: () => ({
+      session: async () => ['EUR', 'GBP', 'GMD'].map(currency => ({
+        agent: targetId,
+        currency,
+        availableMinor: 0,
+        reservedMinor: 0,
+        paidOutMinor: 0
+      }))
+    })
+  }));
+  t.mock.method(WalletFunding, 'aggregate', () => ({
+    session: async () => []
+  }));
+
+  let response;
+  await walletController({}).getAgentWallets({
+    params: { agentId: targetId },
+    user: { _id: '507f191e810c19729de860ea', role: 'SUPER_ADMIN' }
+  }, {
+    json: body => { response = body; }
+  }, error => { throw error; });
+
+  assert.deepEqual(targetFilter, { _id: targetId });
+  assert.equal(response.success, true);
+  assert.equal(response.data.agent.role, 'ADMIN');
+  assert.equal(response.data.wallets.length, 3);
 });
 
 test('administrators can adjust their own active account', async t => {
@@ -290,4 +336,98 @@ test('administrators can adjust their own active account', async t => {
   assert.equal(response.success, true);
   assert.equal(wallet.availableMinor, 1100);
   assert.equal(wallet.version, 1);
+});
+
+test('Super Admin can reduce another administrator wallet with immutable ledger and audit records', async t => {
+  mockTransaction(t);
+  const actorId = '507f191e810c19729de860ea';
+  const targetId = '507f191e810c19729de860eb';
+  let targetFilter;
+  t.mock.method(User, 'updateOne', async filter => {
+    targetFilter = filter;
+    return { modifiedCount: 1 };
+  });
+  const wallet = {
+    agent: targetId,
+    currency: 'EUR',
+    availableMinor: 5000,
+    reservedMinor: 0,
+    paidOutMinor: 0,
+    version: 2,
+    save: async () => {}
+  };
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  t.mock.method(WalletAdjustment, 'findOne', () => ({
+    session: async () => null,
+    then: (resolve, reject) => Promise.resolve(null).then(resolve, reject)
+  }));
+  t.mock.method(WalletAdjustment, 'create', async ([record]) => [{
+    ...record,
+    id: '507f191e810c19729de860f1',
+    reference: 'ADJ-ADMIN-DEBIT'
+  }]);
+  let ledgerLines;
+  t.mock.method(LedgerEntry, 'create', async lines => {
+    ledgerLines = lines;
+    return [];
+  });
+  let auditRecord;
+  t.mock.method(AuditLog, 'create', async ([record]) => {
+    auditRecord = record;
+    return [];
+  });
+
+  let response;
+  await walletController({}).createWalletAdjustment({
+    params: { agentId: targetId },
+    body: { currency: 'EUR', amount: 25, direction: 'DEBIT', reason: 'Correct an approved over-credit' },
+    user: { _id: actorId, id: actorId, role: 'SUPER_ADMIN' },
+    ip: '127.0.0.1',
+    get: () => 'super-admin-other-admin-debit'
+  }, {
+    status: code => ({ json: body => { response = { ...body, statusCode: code }; } }),
+    json: body => { response = body; }
+  }, error => { throw error; });
+
+  assert.deepEqual(targetFilter, { _id: targetId });
+  assert.equal(response.success, true);
+  assert.equal(wallet.availableMinor, 2500);
+  assert.equal(wallet.version, 3);
+  assert.equal(response.data.agent, targetId);
+  assert.equal(response.data.createdBy, actorId);
+  assert.equal(ledgerLines[0].debitMinor, 2500);
+  assert.equal(ledgerLines[1].creditMinor, 2500);
+  assert.equal(auditRecord.action, 'WALLET_ADJUSTED');
+  assert.deepEqual(auditRecord.before, { availableBalanceMinor: 5000 });
+  assert.equal(auditRecord.after.availableBalanceMinor, 2500);
+  assert.equal(auditRecord.reason, 'Correct an approved over-credit');
+});
+
+test('regular administrators cannot adjust another administrator wallet', async t => {
+  mockTransaction(t);
+  let targetFilter;
+  t.mock.method(User, 'updateOne', async filter => {
+    targetFilter = filter;
+    return { modifiedCount: 0 };
+  });
+  t.mock.method(WalletAdjustment, 'findOne', () => ({
+    session: async () => null,
+    then: (resolve, reject) => Promise.resolve(null).then(resolve, reject)
+  }));
+
+  await assert.rejects(walletController({}).createWalletAdjustment({
+    params: { agentId: '507f191e810c19729de860eb' },
+    body: { currency: 'EUR', amount: 25, direction: 'CREDIT', reason: 'A regular administrator request' },
+    user: { _id: '507f191e810c19729de860ea', id: '507f191e810c19729de860ea', role: 'ADMIN' },
+    get: () => 'regular-admin-other-admin'
+  }, {
+    status: () => ({ json: () => {} }),
+    json: () => {}
+  }, error => { throw error; }), error => error.statusCode === 409);
+
+  assert.deepEqual(targetFilter, {
+    _id: '507f191e810c19729de860eb',
+    role: 'AGENT',
+    status: 'ACTIVE'
+  });
 });
