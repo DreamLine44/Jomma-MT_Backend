@@ -10,6 +10,7 @@ const {withTransaction} = require('../services/transactionService');
 const crypto = require('crypto');
 const Notification = require('../models/Notification');
 const { pagination, isValidObjectId } = require('../validators/commonValidators');
+const realtimeIntegration = require('../services/realtimeIntegration');
 
 module.exports = (config) => ({
   listMyPayments: asyncHandler(async(req,res)=>{const paging=pagination(req.query,25,100);const filter={assignedAgent:req.user._id,status:'PAID'};const [rows,total]=await Promise.all([Transfer.find(filter).sort({paidAt:-1,_id:-1}).skip(paging.skip).limit(paging.limit),Transfer.countDocuments(filter)]);res.json({success:true,data:rows,pagination:{page:paging.page,limit:paging.limit,total}});}),
@@ -57,6 +58,14 @@ module.exports = (config) => ({
       const notifyIds=[transfer.sender,transfer.sourceAgent,transfer.createdBy].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
       if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer paid',message:`Transfer ${transfer.reference} has been marked as paid.`,type:'TRANSFER'})),{session,ordered:true});
       return transfer;
+    });
+    realtimeIntegration.emitActivity({
+      event: 'payment-recorded',
+      keys: ['payments', 'receipts', 'transfers', 'transferStats', 'notifications'],
+      userIds: [result.sender, result.sourceAgent, result.assignedAgent],
+      roles: ['ADMIN', 'SUPER_ADMIN'],
+      resourceType: 'Transfer',
+      resourceId: result.id
     });
     res.json({success:true,data:result});
   }),

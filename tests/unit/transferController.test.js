@@ -133,27 +133,6 @@ test('regular transfer listings leave archived transfers in the personal archive
     return [{ data: [], total: [] }];
   });
 
-  test('priority transfer sorting puts actionable statuses before newer terminal records', async t => {
-    let pipeline;
-    t.mock.method(Transfer, 'aggregate', async value => {
-      pipeline = value;
-      return [{ data: [], total: [] }];
-    });
-    t.mock.method(Transfer, 'populate', async rows => rows);
-    const controller = transferController({});
-
-    await controller.listTransfers({
-      user: { role: 'SUPER_ADMIN', _id: 'admin-id' },
-      query: { sortBy: 'priority', sortOrder: 'asc' }
-    }, {
-      json: () => {}
-    }, error => { throw error; });
-
-    const priorityStage = pipeline.find(stage => stage.$addFields?._priority);
-    const sortStage = pipeline.find(stage => stage.$sort?._priority);
-    assert.equal(priorityStage.$addFields._priority.$switch.branches[0].case.$eq[1], 'PENDING_APPROVAL');
-    assert.deepEqual(sortStage.$sort, { _priority: 1, createdAt: -1, _id: -1 });
-  });
   t.mock.method(Transfer, 'populate', async (rows, paths) => {
     population = paths;
     return rows;
@@ -169,6 +148,28 @@ test('regular transfer listings leave archived transfers in the personal archive
 
   assert.deepEqual(pipeline[3].$match, { 'archiveState.archivedAt': null });
   assert.deepEqual(population.map(path => path.path), ['assignedAgent', 'sourceAgent', 'createdBy']);
+});
+
+test('priority transfer sorting puts actionable statuses before newer terminal records', async t => {
+  let pipeline;
+  t.mock.method(Transfer, 'aggregate', async value => {
+    pipeline = value;
+    return [{ data: [], total: [] }];
+  });
+  t.mock.method(Transfer, 'populate', async rows => rows);
+  const controller = transferController({});
+
+  await controller.listTransfers({
+    user: { role: 'SUPER_ADMIN', _id: 'admin-id' },
+    query: { sortBy: 'priority', sortOrder: 'asc' }
+  }, {
+    json: () => {}
+  }, error => { throw error; });
+
+  const priorityStage = pipeline.find(stage => stage.$addFields?._priority);
+  const sortStage = pipeline.find(stage => stage.$sort?._priority);
+  assert.equal(priorityStage.$addFields._priority.$switch.branches[0].case.$eq[1], 'PENDING_APPROVAL');
+  assert.deepEqual(sortStage.$sort, { _priority: 1, createdAt: -1, _id: -1 });
 });
 
 test('transfer view categories map to clear status groups', async t => {

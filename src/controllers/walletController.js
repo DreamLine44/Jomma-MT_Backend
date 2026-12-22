@@ -15,6 +15,7 @@ const { withTransaction } = require('../services/transactionService');
 const {toMinorUnits,fromMinorUnits} = require('../utils/money');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
+const realtimeIntegration = require('../services/realtimeIntegration');
 
 function formatWalletRows(wallets, pending, disputed, agentId) {
   return wallets.filter(wallet => !agentId || String(wallet.agent) === String(agentId)).map(wallet => {
@@ -378,6 +379,14 @@ module.exports = (config) => ({
     await audit(req,'WALLET_FUNDING_CREATED','WalletFunding',record.id,null,{reference:record.reference,agentId,currency,amountMinor},null,session);
     return record;
    });
+   realtimeIntegration.emitActivity({
+     event: 'funding-created',
+     keys: ['notifications'],
+     userIds: [funding.agent, funding.createdBy],
+     roles: ['ADMIN', 'SUPER_ADMIN'],
+     resourceType: 'WalletFunding',
+     resourceId: funding.id
+   });
    res.status(replayed?200:201).json({success:true,data:funding,replayed});
   } catch(error){if(error.code===11000&&key){const existing=await WalletFunding.findOne({createdBy:req.user._id,idempotencyKey:key});if(existing){if(existing.idempotencyPayloadHash!==idempotencyPayloadHash)throw new AppError('This Idempotency-Key was already used with different funding details.',409,'IDEMPOTENCY_CONFLICT');return res.status(200).json({success:true,data:existing,replayed:true});}}throw error;}
  }),
@@ -408,6 +417,14 @@ module.exports = (config) => ({
       await audit(req,'WALLET_FUNDING_CONFIRMED','WalletFunding',f.id,{status:'PENDING_CONFIRMATION'},{status:'CONFIRMED',amountMinor:f.amountMinor},null,s);
       if(String(f.createdBy)!==String(req.user._id))await Notification.create([{user:f.createdBy,title:'Agent confirmed wallet funding',message:`Funding ${f.reference} was confirmed by the agent.`,type:'WALLET_FUNDING'}],{session:s});
       return f;
+    });
+    realtimeIntegration.emitActivity({
+      event: 'funding-confirmed',
+      keys: ['notifications'],
+      userIds: [record.agent, record.createdBy],
+      roles: ['ADMIN', 'SUPER_ADMIN'],
+      resourceType: 'WalletFunding',
+      resourceId: record.id
     });
     res.json({success:true,data:record});
   }),
