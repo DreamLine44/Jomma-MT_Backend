@@ -20,4 +20,8 @@ test('realtime helper filters unrelated keys', () => {
     filterRealtimeKeys(['transfers', 'users', 'notifications', 'transfers']),
     ['transfers', 'notifications']
   );
+  assert.deepEqual(
+    filterRealtimeKeys(['fundings', 'pendingFundingCount', 'wallets', 'summary', 'ledger', 'audit']),
+    ['fundings', 'pendingFundingCount', 'wallets', 'summary', 'ledger', 'audit']
+  );
 });

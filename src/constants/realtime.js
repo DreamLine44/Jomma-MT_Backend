@@ -5,7 +5,13 @@ const REALTIME_ALLOWED_KEYS = Object.freeze([
   'transfers',
   'transferStats',
   'payments',
-  'receipts'
+  'receipts',
+  'fundings',
+  'pendingFundingCount',
+  'wallets',
+  'summary',
+  'ledger',
+  'audit'
 ]);
 
 function filterRealtimeKeys(keys) {

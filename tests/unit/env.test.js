@@ -31,7 +31,7 @@ test('loads validated Jomma-MT environment configuration', () => {
     assert.equal(config.refreshDays, 30);
     assert.equal(config.rateMaxAgeHours, 24);
     assert.equal(config.trustProxyHops, 2);
-    assert.equal(config.realtimeEnabled, false);
+    assert.equal(config.realtimeEnabled, true);
   });
 });
 

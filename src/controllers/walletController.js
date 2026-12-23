@@ -17,6 +17,19 @@ const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const realtimeIntegration = require('../services/realtimeIntegration');
 
+function emitWalletActivity(event, record, { resourceType = 'WalletFunding', keys } = {}) {
+  realtimeIntegration.emitActivity({
+    event,
+    keys,
+    userIds: [record.agent, record.createdBy],
+    roles: ['ADMIN', 'SUPER_ADMIN'],
+    resourceType,
+    resourceId: record.id
+  });
+}
+
+const fundingActivityKeys = ['fundings', 'pendingFundingCount', 'wallets', 'summary', 'ledger', 'audit', 'notifications'];
+
 function formatWalletRows(wallets, pending, disputed, agentId) {
   return wallets.filter(wallet => !agentId || String(wallet.agent) === String(agentId)).map(wallet => {
     const pendingRow = pending.find(row =>
@@ -379,14 +392,7 @@ module.exports = (config) => ({
     await audit(req,'WALLET_FUNDING_CREATED','WalletFunding',record.id,null,{reference:record.reference,agentId,currency,amountMinor},null,session);
     return record;
    });
-   realtimeIntegration.emitActivity({
-     event: 'funding-created',
-     keys: ['notifications'],
-     userIds: [funding.agent, funding.createdBy],
-     roles: ['ADMIN', 'SUPER_ADMIN'],
-     resourceType: 'WalletFunding',
-     resourceId: funding.id
-   });
+   emitWalletActivity('funding-created', funding, { keys: fundingActivityKeys });
    res.status(replayed?200:201).json({success:true,data:funding,replayed});
   } catch(error){if(error.code===11000&&key){const existing=await WalletFunding.findOne({createdBy:req.user._id,idempotencyKey:key});if(existing){if(existing.idempotencyPayloadHash!==idempotencyPayloadHash)throw new AppError('This Idempotency-Key was already used with different funding details.',409,'IDEMPOTENCY_CONFLICT');return res.status(200).json({success:true,data:existing,replayed:true});}}throw error;}
  }),
@@ -399,11 +405,14 @@ module.exports = (config) => ({
       if(!f)throw new AppError('Funding is not awaiting your confirmation.',409);
       let w=await Wallet.findOne({agent:req.user._id,currency:f.currency}).session(s);
       if(!w) w=(await Wallet.create([{agent:req.user._id,currency:f.currency}],{session:s,ordered:true}))[0];
+      if(!Number.isSafeInteger(w.version)||w.version>=Number.MAX_SAFE_INTEGER){
+        throw new AppError('The wallet has reached its supported accounting version limit.',409);
+      }
       if(!Number.isSafeInteger(w.availableMinor+w.reservedMinor)||w.availableMinor+w.reservedMinor>Number.MAX_SAFE_INTEGER-f.amountMinor){
         throw new AppError('The resulting wallet balance would exceed the supported safe-integer limit.',409);
       }
       w.availableMinor+=f.amountMinor;
-      w.version=(w.version||0)+1;
+      w.version+=1;
       await w.save({session:s});
       f.status='CONFIRMED';
       f.confirmedAt=new Date();
@@ -418,19 +427,12 @@ module.exports = (config) => ({
       if(String(f.createdBy)!==String(req.user._id))await Notification.create([{user:f.createdBy,title:'Agent confirmed wallet funding',message:`Funding ${f.reference} was confirmed by the agent.`,type:'WALLET_FUNDING'}],{session:s});
       return f;
     });
-    realtimeIntegration.emitActivity({
-      event: 'funding-confirmed',
-      keys: ['notifications'],
-      userIds: [record.agent, record.createdBy],
-      roles: ['ADMIN', 'SUPER_ADMIN'],
-      resourceType: 'WalletFunding',
-      resourceId: record.id
-    });
+    emitWalletActivity('funding-confirmed', record, { keys: fundingActivityKeys });
     res.json({success:true,data:record});
   }),
-  disputeFunding: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('Provide a dispute reason between 5 and 500 characters.');const f=await withTransaction(async session=>{const agentLock=await User.updateOne({_id:req.user._id,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session});if(agentLock.modifiedCount!==1)throw new AppError('Agent account is no longer active.',409);const record=await WalletFunding.findOneAndUpdate({_id:req.params.id,agent:req.user._id,status:'PENDING_CONFIRMATION'},{$set:{status:'DISPUTED',disputeReason:reason}},{new:true,session});if(!record)throw new AppError('Funding is not awaiting confirmation.',409);await audit(req,'WALLET_FUNDING_DISPUTED','WalletFunding',record.id,{status:'PENDING_CONFIRMATION'},{status:'DISPUTED'},reason,session);if(String(record.createdBy)!==String(req.user._id))await Notification.create([{user:record.createdBy,title:'Agent disputed wallet funding',message:`Funding ${record.reference} was disputed. Reason: ${reason}`,type:'WALLET_FUNDING'}], { session });return record;});res.json({success:true,data:f});}),
-  reopenFunding: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required.');const f=await withTransaction(async session=>{const record=await WalletFunding.findOneAndUpdate({_id:req.params.id,status:'DISPUTED'},{$set:{status:'PENDING_CONFIRMATION'},$unset:{disputeReason:1}},{new:true,session});if(!record)throw new AppError('Only disputed funding can be reopened.',409);await Notification.create([{user:record.agent,title:'Wallet funding requires confirmation again',message:`Funding ${record.reference} has been reopened for your review.`,type:'WALLET_FUNDING'}], { session });await audit(req,'WALLET_FUNDING_REOPENED','WalletFunding',record.id,{status:'DISPUTED'},{status:'PENDING_CONFIRMATION'},reason,session);return record;});res.json({success:true,data:f});}),
-  resolveFundingDispute: asyncHandler(async(req,res)=>{const decision=String(req.body.decision||'').toUpperCase(),reason=String(req.body.reason||'').trim();if(!['REOPEN','CANCEL'].includes(decision)||reason.length<5||reason.length>500)throw new AppError('Choose REOPEN or CANCEL and provide a reason of 5–500 characters.');const f=await withTransaction(async s=>{const record=await WalletFunding.findOne({_id:req.params.id,status:'DISPUTED'}).session(s);if(!record)throw new AppError('Only disputed funding can be resolved.',409);const before={status:record.status,disputeReason:record.disputeReason};if(decision==='REOPEN'){record.status='PENDING_CONFIRMATION';record.disputeReason=undefined;}else{record.status='CANCELLED';record.cancelReason=reason;}await record.save({session:s});if(decision==='REOPEN')await Notification.create([{user:record.agent,title:'Funding dispute reviewed',message:`Funding ${record.reference} is ready for your confirmation again.`,type:'WALLET_FUNDING'}], { session: s });else await Notification.create([{user:record.agent,title:'Wallet funding cancelled',message:`Funding ${record.reference} was cancelled after dispute review.`,type:'WALLET_FUNDING'}], { session: s });await audit(req,'WALLET_FUNDING_DISPUTE_RESOLVED','WalletFunding',record.id,before,{status:record.status,decision},reason,s);return record;});res.json({success:true,data:f});}),
+  disputeFunding: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('Provide a dispute reason between 5 and 500 characters.');const f=await withTransaction(async session=>{const agentLock=await User.updateOne({_id:req.user._id,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session});if(agentLock.modifiedCount!==1)throw new AppError('Agent account is no longer active.',409);const record=await WalletFunding.findOneAndUpdate({_id:req.params.id,agent:req.user._id,status:'PENDING_CONFIRMATION'},{$set:{status:'DISPUTED',disputeReason:reason}},{new:true,session});if(!record)throw new AppError('Funding is not awaiting confirmation.',409);await audit(req,'WALLET_FUNDING_DISPUTED','WalletFunding',record.id,{status:'PENDING_CONFIRMATION'},{status:'DISPUTED'},reason,session);if(String(record.createdBy)!==String(req.user._id))await Notification.create([{user:record.createdBy,title:'Agent disputed wallet funding',message:`Funding ${record.reference} was disputed. Reason: ${reason}`,type:'WALLET_FUNDING'}], { session });return record;});emitWalletActivity('funding-disputed',f,{keys:fundingActivityKeys});res.json({success:true,data:f});}),
+  reopenFunding: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required.');const f=await withTransaction(async session=>{const record=await WalletFunding.findOneAndUpdate({_id:req.params.id,status:'DISPUTED'},{$set:{status:'PENDING_CONFIRMATION'},$unset:{disputeReason:1}},{new:true,session});if(!record)throw new AppError('Only disputed funding can be reopened.',409);await Notification.create([{user:record.agent,title:'Wallet funding requires confirmation again',message:`Funding ${record.reference} has been reopened for your review.`,type:'WALLET_FUNDING'}], { session });await audit(req,'WALLET_FUNDING_REOPENED','WalletFunding',record.id,{status:'DISPUTED'},{status:'PENDING_CONFIRMATION'},reason,session);return record;});emitWalletActivity('funding-reopened',f,{keys:fundingActivityKeys});res.json({success:true,data:f});}),
+  resolveFundingDispute: asyncHandler(async(req,res)=>{const decision=String(req.body.decision||'').toUpperCase(),reason=String(req.body.reason||'').trim();if(!['REOPEN','CANCEL'].includes(decision)||reason.length<5||reason.length>500)throw new AppError('Choose REOPEN or CANCEL and provide a reason of 5–500 characters.');const f=await withTransaction(async s=>{const record=await WalletFunding.findOne({_id:req.params.id,status:'DISPUTED'}).session(s);if(!record)throw new AppError('Only disputed funding can be resolved.',409);const before={status:record.status,disputeReason:record.disputeReason};if(decision==='REOPEN'){record.status='PENDING_CONFIRMATION';record.disputeReason=undefined;}else{record.status='CANCELLED';record.cancelReason=reason;}await record.save({session:s});if(decision==='REOPEN')await Notification.create([{user:record.agent,title:'Funding dispute reviewed',message:`Funding ${record.reference} is ready for your confirmation again.`,type:'WALLET_FUNDING'}], { session: s });else await Notification.create([{user:record.agent,title:'Wallet funding cancelled',message:`Funding ${record.reference} was cancelled after dispute review.`,type:'WALLET_FUNDING'}], { session: s });await audit(req,'WALLET_FUNDING_DISPUTE_RESOLVED','WalletFunding',record.id,before,{status:record.status,decision},reason,s);return record;});emitWalletActivity('funding-dispute-resolved',f,{keys:fundingActivityKeys});res.json({success:true,data:f});}),
 
   listWalletAdjustments: asyncHandler(async (req, res) => {
     const agentId = req.params.agentId;
@@ -492,6 +494,9 @@ module.exports = (config) => ({
         let wallet = await Wallet.findOne({ agent: agentId, currency }).session(session);
         if (!wallet) wallet = (await Wallet.create([{ agent: agentId, currency }], { session, ordered: true }))[0];
 
+        if (!Number.isSafeInteger(wallet.version) || wallet.version >= Number.MAX_SAFE_INTEGER) {
+          throw new AppError('The wallet has reached its supported accounting version limit.', 409);
+        }
         const previousAvailableBalanceMinor = wallet.availableMinor;
         if (normalizedDirection === 'CREDIT') {
           const totalBalance = (wallet.availableMinor || 0) + (wallet.reservedMinor || 0);
@@ -533,6 +538,10 @@ module.exports = (config) => ({
         }, reason, session);
         return record;
       });
+      if (!replayed) emitWalletActivity('wallet-adjusted', adjustment, {
+        resourceType: 'WalletAdjustment',
+        keys: ['wallets', 'summary', 'ledger', 'audit']
+      });
       res.status(replayed ? 200 : 201).json({ success: true, data: adjustment, replayed });
     } catch (error) {
       if (error.code === 11000 && idempotencyKey) {
@@ -545,5 +554,5 @@ module.exports = (config) => ({
       throw error;
     }
   }),
-  cancelFunding: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A cancellation reason of 5–500 characters is required.');const f=await withTransaction(async session=>{const record=await WalletFunding.findOneAndUpdate({_id:req.params.id,status:{$in:['PENDING_CONFIRMATION','DISPUTED']}},{$set:{status:'CANCELLED',cancelReason:reason}},{new:true,session});if(!record)throw new AppError('Only pending or disputed funding can be cancelled.',409);await Notification.create([{user:record.agent,title:'Wallet funding cancelled',message:`Funding ${record.reference} was cancelled.`,type:'WALLET_FUNDING'}], { session });await audit(req,'WALLET_FUNDING_CANCELLED','WalletFunding',record.id,null,{status:'CANCELLED'},reason,session);return record;});return res.json({success:true,data:f});})
+  cancelFunding: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A cancellation reason of 5–500 characters is required.');const f=await withTransaction(async session=>{const record=await WalletFunding.findOneAndUpdate({_id:req.params.id,status:{$in:['PENDING_CONFIRMATION','DISPUTED']}},{$set:{status:'CANCELLED',cancelReason:reason}},{new:true,session});if(!record)throw new AppError('Only pending or disputed funding can be cancelled.',409);await Notification.create([{user:record.agent,title:'Wallet funding cancelled',message:`Funding ${record.reference} was cancelled.`,type:'WALLET_FUNDING'}], { session });await audit(req,'WALLET_FUNDING_CANCELLED','WalletFunding',record.id,null,{status:'CANCELLED'},reason,session);return record;});emitWalletActivity('funding-cancelled',f,{keys:fundingActivityKeys});return res.json({success:true,data:f});})
 });

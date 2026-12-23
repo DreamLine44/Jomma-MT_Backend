@@ -4,7 +4,7 @@
 
 - The backend full unit suite passed: 163 tests. Backend syntax and local-import checks passed.
 - Backend dependency audit and frontend production-dependency audit each reported zero vulnerabilities.
-- Added configurable `API_RATE_LIMIT` with a default of 3,000 requests per client IP per 15 minutes. This accommodates the frontend's normal background polling for multiple users behind a shared IP while preserving stricter endpoint-specific authentication limits.
+- Added configurable `API_RATE_LIMIT` with a default of 3,000 requests per client IP per 15 minutes, preserving stricter endpoint-specific authentication limits.
 - Corrected the frontend README to describe the implemented two-factor authentication and session management.
 - Frontend lint and production build had passed during the immediately preceding UI changes. The latest full frontend test attempt passed 40 tests but Vitest could not start the i18n test worker because of worker-startup timeouts; frontend tests are not claimed as fully green in this run.
 - No replica-set integration run was possible because `TEST_MONGODB_URI` is unset. No live database was accessed. The local backend `.env.development.local` was preserved.

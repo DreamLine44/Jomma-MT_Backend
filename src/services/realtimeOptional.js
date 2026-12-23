@@ -17,7 +17,7 @@ function configureRealtime(httpServer, config) {
         origin: config.corsOrigins,
         credentials: false
       },
-      transports: ['websocket', 'polling']
+      transports: ['websocket']
     });
     io.use(async (socket, next) => {
       try {

@@ -11,6 +11,7 @@ const AuditLog = require('../../src/models/AuditLog');
 const Notification = require('../../src/models/Notification');
 const WalletAdjustment = require('../../src/models/WalletAdjustment');
 const walletController = require('../../src/controllers/walletController');
+const realtimeIntegration = require('../../src/services/realtimeIntegration');
 
 function mockTransaction(t) {
   const previousReadyState = mongoose.connection.readyState;
@@ -25,6 +26,7 @@ function mockTransaction(t) {
 test('agent confirms funding atomically and credits the wallet', async t => {
   mockTransaction(t);
   t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  const realtimeEvent = t.mock.method(realtimeIntegration, 'emitActivity', () => {});
 
   const funding = {
     _id: '507f191e810c19729de860ea',
@@ -70,6 +72,44 @@ test('agent confirms funding atomically and credits the wallet', async t => {
   assert.equal(wallet.availableMinor, 60000);
   assert.equal(wallet.version, 4);
   assert.equal(funding.confirmedBy, funding.agent);
+  assert.deepEqual(realtimeEvent.mock.calls[0].arguments[0].keys, [
+    'fundings', 'pendingFundingCount', 'wallets', 'summary', 'ledger', 'audit', 'notifications'
+  ]);
+});
+
+test('agent funding confirmation rejects an exhausted wallet version without applying the funding', async t => {
+  mockTransaction(t);
+  const funding = {
+    _id: '507f191e810c19729de860ea',
+    reference: 'FND-VERSION-LIMIT',
+    agent: '507f191e810c19729de860eb',
+    createdBy: '507f191e810c19729de860ec',
+    currency: 'EUR',
+    amountMinor: 500,
+    status: 'PENDING_CONFIRMATION',
+    save: async () => assert.fail('Funding must remain pending when wallet versioning is exhausted.')
+  };
+  const wallet = {
+    availableMinor: 1000,
+    reservedMinor: 0,
+    version: Number.MAX_SAFE_INTEGER,
+    save: async () => assert.fail('An exhausted wallet version must not be saved.')
+  };
+  t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  t.mock.method(WalletFunding, 'findOne', () => ({ session: async () => funding }));
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  t.mock.method(LedgerEntry, 'create', () => assert.fail('No ledger entry should be posted.'));
+
+  await assert.rejects(walletController({}).confirmFunding({
+    params: { id: funding._id },
+    user: { _id: funding.agent, id: funding.agent, role: 'AGENT' },
+    ip: '127.0.0.1'
+  }, { json: () => assert.fail('Funding should not be confirmed.') }, error => { throw error; }), {
+    statusCode: 409
+  });
+
+  assert.equal(wallet.availableMinor, 1000);
+  assert.equal(funding.status, 'PENDING_CONFIRMATION');
 });
 
 test('agent confirmation creates a missing wallet instead of returning a generic server error', async t => {
@@ -172,6 +212,39 @@ test('administrator credit adjustment creates a missing wallet and posts ledger 
   assert.equal(response.success, true);
   assert.equal(wallet.availableMinor, 1000000);
   assert.equal(wallet.version, 1);
+});
+
+test('wallet adjustment rejects an exhausted wallet version before recording a financial entry', async t => {
+  mockTransaction(t);
+  const agentId = '507f191e810c19729de860eb';
+  const wallet = {
+    availableMinor: 2000,
+    reservedMinor: 0,
+    version: Number.MAX_SAFE_INTEGER,
+    save: async () => assert.fail('An exhausted wallet version must not be saved.')
+  };
+  const priorQuery = {
+    session: async () => null,
+    then: (resolve, reject) => Promise.resolve(null).then(resolve, reject)
+  };
+  t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
+  t.mock.method(WalletAdjustment, 'findOne', () => priorQuery);
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  t.mock.method(WalletAdjustment, 'create', () => assert.fail('No adjustment record should be created.'));
+  t.mock.method(LedgerEntry, 'create', () => assert.fail('No ledger entry should be posted.'));
+
+  await assert.rejects(walletController({}).createWalletAdjustment({
+    params: { agentId },
+    body: { currency: 'EUR', amount: 10, direction: 'DEBIT', reason: 'Correct an audited cash error' },
+    user: { _id: '507f191e810c19729de860ea', id: '507f191e810c19729de860ea', role: 'SUPER_ADMIN' },
+    ip: '127.0.0.1',
+    get: name => name === 'Idempotency-Key' ? 'wallet-version-limit-key' : undefined
+  }, {
+    status: () => ({ json: () => assert.fail('Adjustment should not be recorded.') }),
+    json: () => assert.fail('Adjustment should not be recorded.')
+  }, error => { throw error; }), { statusCode: 409 });
+
+  assert.equal(wallet.availableMinor, 2000);
 });
 
 test('Super Admin wallet summary includes every account and repairs missing currency wallets', async t => {

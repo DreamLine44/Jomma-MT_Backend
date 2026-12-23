@@ -109,11 +109,11 @@ test('administrator transfer creation requires a payout agent', async () => {
   }), /Select an active payout agent/i);
 });
 
-test('administrator transfer creation reserves funds and sends the transfer to its selected agent', async t => {
+test('administrator transfer creation reserves funds but still requires administrator approval', async t => {
   mockTransaction(t);
   const wallet = { availableMinor: 5000, reservedMinor: 0, version: 0, save: async () => {} };
   const agent = { _id: agentId };
-  const createdTransfer = { id: transferId.toString(), status: 'ASSIGNED' };
+  const createdTransfer = { id: transferId.toString(), status: 'PENDING_APPROVAL' };
   const query = { session: async () => agent };
   const priorQuery = {
     session: async () => null,
@@ -121,7 +121,7 @@ test('administrator transfer creation reserves funds and sends the transfer to i
   };
   t.mock.method(Transfer, 'findOne', () => priorQuery);
   t.mock.method(Transfer, 'create', async documents => {
-    assert.equal(documents[0].status, 'ASSIGNED');
+    assert.equal(documents[0].status, 'PENDING_APPROVAL');
     assert.equal(String(documents[0].assignedAgent), agentId.toString());
     createdTransfer.reference = documents[0].reference;
     return [createdTransfer];
@@ -130,7 +130,8 @@ test('administrator transfer creation reserves funds and sends the transfer to i
   t.mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
   t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
   t.mock.method(LedgerEntry, 'create', async () => []);
-  t.mock.method(Notification, 'create', async () => []);
+  let notification;
+  t.mock.method(Notification, 'create', async rows => { notification = rows[0]; });
   t.mock.method(AuditLog, 'create', async () => []);
   const controller = transferController({});
 
@@ -153,6 +154,8 @@ test('administrator transfer creation reserves funds and sends the transfer to i
   assert.equal(response.body.data, createdTransfer);
   assert.equal(wallet.availableMinor, 4000);
   assert.equal(wallet.reservedMinor, 1000);
+  assert.equal(notification.title, 'Transfer assigned');
+  assert.match(notification.message, /awaits administrator approval/i);
 });
 
 test('admin approval is rejected until a payout agent is assigned', async t => {
@@ -298,6 +301,30 @@ test('agent cannot accept an assigned transfer without its full wallet reservati
   }), { code: 'INSUFFICIENT_FUNDS' });
 
   assert.equal(transfer.status, 'ASSIGNED');
+});
+
+test('agent cannot accept an assigned transfer before administrator approval', async t => {
+  mockTransaction(t);
+  const transfer = makeTransfer({ status: 'PENDING_APPROVAL', assignedAgent: agentId });
+  t.mock.method(Transfer, 'findOne', filter => {
+    assert.deepEqual(filter, {
+      _id: transferId,
+      assignedAgent: agentId,
+      status: { $in: ['ASSIGNED', 'PROCESSING'] }
+    });
+    return { session: async () => null };
+  });
+  const accountLock = t.mock.method(User, 'updateOne', () => assert.fail('An unapproved transfer must not lock or change the agent account.'));
+  const controller = transferController({});
+
+  await assert.rejects(invoke(controller.acceptTransfer, {
+    params: { id: transferId },
+    user: { _id: agentId, role: 'AGENT' },
+    ip: '127.0.0.1'
+  }), { statusCode: 409 });
+
+  assert.equal(transfer.status, 'PENDING_APPROVAL');
+  assert.equal(accountLock.mock.calls.length, 0);
 });
 
 test('agent confirmation moves an assigned transfer into processing', async t => {

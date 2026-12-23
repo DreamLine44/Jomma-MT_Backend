@@ -20,6 +20,9 @@ const ExchangeRate = require('../models/ExchangeRate');
 const BusinessSettings = require('../models/BusinessSettings');
 const realtimeIntegration = require('../services/realtimeIntegration');
 
+const transferStatusActivityKeys = ['transfers', 'transferStats', 'payments', 'receipts', 'notifications', 'audit'];
+const transferFinancialActivityKeys = [...transferStatusActivityKeys, 'wallets', 'summary', 'ledger'];
+
 async function getBusinessBranding(config) {
   const settings = await BusinessSettings.findById('business-profile').lean();
   return {
@@ -118,6 +121,13 @@ async function updatePersonalTransferState(req, res, { field, value, action, rea
     }).lean();
     await audit(req, action, 'Transfer', transfer._id, { [field]: current?.[field] || null }, { [field]: updated?.[field] || null }, reason, session);
     return updated;
+  });
+  realtimeIntegration.emitActivity({
+    event: action.toLowerCase().replaceAll('_', '-'),
+    keys: ['transfers', 'audit'],
+    userIds: [req.user._id],
+    resourceType: 'Transfer',
+    resourceId: transfer.id
   });
   res.json({
     success: true,
@@ -357,14 +367,14 @@ module.exports = (config) => ({
       ],session});
     }
     const assignedAt=payoutAgent?new Date():undefined;
-    const created=(await Transfer.create([{reference,sender:req.user.role==='CUSTOMER'?req.user._id:undefined,sourceAgent:sourceAgentId,assignedAgent:payoutAgent?._id,assignedAt,status:payoutAgent?'ASSIGNED':'PENDING_APPROVAL',senderName,senderPhone,recipientName,recipientPhone,sourceCurrency:b.sourceCurrency,sourceAmountMinor,payoutCurrency:b.payoutCurrency,payoutAmountMinor,exchangeRate:rate,rateSource:(isAdmin&&((b.exchangeRate!==undefined&&b.exchangeRate!=='')||(b.payoutAmount!==undefined&&b.payoutAmount!=='')))?'MANUAL':'SYSTEM',createdBy:req.user._id,idempotencyKey:idempotencyKey||undefined,idempotencyPayloadHash:idempotencyKey?idempotencyPayloadHash:undefined,pricingOverrideReason:pricingOverrideRequested?pricingOverrideReason:undefined}],{session}))[0];
+    const created=(await Transfer.create([{reference,sender:req.user.role==='CUSTOMER'?req.user._id:undefined,sourceAgent:sourceAgentId,assignedAgent:payoutAgent?._id,assignedAt,status:'PENDING_APPROVAL',senderName,senderPhone,recipientName,recipientPhone,sourceCurrency:b.sourceCurrency,sourceAmountMinor,payoutCurrency:b.payoutCurrency,payoutAmountMinor,exchangeRate:rate,rateSource:(isAdmin&&((b.exchangeRate!==undefined&&b.exchangeRate!=='')||(b.payoutAmount!==undefined&&b.payoutAmount!=='')))?'MANUAL':'SYSTEM',createdBy:req.user._id,idempotencyKey:idempotencyKey||undefined,idempotencyPayloadHash:idempotencyKey?idempotencyPayloadHash:undefined,pricingOverrideReason:pricingOverrideRequested?pricingOverrideReason:undefined}],{session}))[0];
     await audit(req,'TRANSFER_CREATED','Transfer',created.id,null,{reference:created.reference,status:created.status,assignedAgent:created.assignedAgent,rateSource:created.rateSource,pricingOverrideReason:created.pricingOverrideReason},pricingOverrideReason||null,session);
-    if(payoutAgent)await Notification.create([{user:payoutAgent._id,title:'New transfer assigned',message:`Transfer ${created.reference} has been assigned to you and is ready for your confirmation.`,type:'TRANSFER'}],{session});
+    if(payoutAgent)await Notification.create([{user:payoutAgent._id,title:'Transfer assigned',message:`Transfer ${created.reference} is assigned to you and awaits administrator approval.`,type:'TRANSFER'}],{session});
     return created;
    });
    realtimeIntegration.emitActivity({
      event: 'transfer-created',
-     keys: ['transfers', 'transferStats', 'notifications'],
+     keys: transferFinancialActivityKeys,
      userIds: [transfer.createdBy, transfer.assignedAgent, transfer.sourceAgent],
      roles: ['ADMIN', 'SUPER_ADMIN'],
      resourceType: 'Transfer',
@@ -587,7 +597,7 @@ module.exports = (config) => ({
     });
     realtimeIntegration.emitActivity({
       event: 'transfer-approved',
-      keys: ['transfers', 'transferStats', 'payments', 'receipts', 'notifications'],
+      keys: transferStatusActivityKeys,
       userIds: [row.assignedAgent, row.sender, row.sourceAgent],
       roles: ['ADMIN', 'SUPER_ADMIN'],
       resourceType: 'Transfer',
@@ -628,7 +638,7 @@ module.exports = (config) => ({
     });
     realtimeIntegration.emitActivity({
       event: 'transfer-rejected',
-      keys: ['transfers', 'transferStats', 'payments', 'receipts', 'notifications'],
+      keys: transferFinancialActivityKeys,
       userIds: [row.assignedAgent, row.sender, row.sourceAgent],
       roles: ['ADMIN', 'SUPER_ADMIN'],
       resourceType: 'Transfer',
@@ -721,7 +731,7 @@ module.exports = (config) => ({
     });
     realtimeIntegration.emitActivity({
       event: 'transfer-assigned',
-      keys: ['transfers', 'transferStats', 'payments', 'receipts', 'notifications'],
+      keys: transferFinancialActivityKeys,
       userIds: [row.assignedAgent, row.sender, row.sourceAgent],
       roles: ['ADMIN', 'SUPER_ADMIN'],
       resourceType: 'Transfer',
@@ -762,7 +772,7 @@ module.exports = (config) => ({
     const notifyIds=[t.sender,t.sourceAgent,t.createdBy].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
     if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer accepted',message:`Transfer ${t.reference} was accepted by its assigned agent; its payout funds are now committed.`,type:'TRANSFER'})),{session:s,ordered:true});
     return t;
-  });realtimeIntegration.emitActivity({event:'transfer-accepted',keys:['transfers','transferStats','payments','receipts','notifications'],userIds:[row.assignedAgent,row.sender,row.sourceAgent],roles:['ADMIN','SUPER_ADMIN'],resourceType:'Transfer',resourceId:row.id});res.json({success:true,data:row});}),
+  });realtimeIntegration.emitActivity({event:'transfer-accepted',keys:transferFinancialActivityKeys,userIds:[row.assignedAgent,row.sender,row.sourceAgent],roles:['ADMIN','SUPER_ADMIN'],resourceType:'Transfer',resourceId:row.id});res.json({success:true,data:row});}),
   holdTransfer: asyncHandler(async(req,res)=>{
     const reason=String(req.body.reason||'').trim();
     if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required to place a transfer on hold.');
@@ -785,7 +795,7 @@ module.exports = (config) => ({
     });
     realtimeIntegration.emitActivity({
       event: 'transfer-held',
-      keys: ['transfers', 'transferStats', 'notifications'],
+      keys: transferStatusActivityKeys,
       userIds: [row.assignedAgent, row.sender, row.sourceAgent],
       roles: ['ADMIN', 'SUPER_ADMIN'],
       resourceType: 'Transfer',
@@ -816,7 +826,7 @@ module.exports = (config) => ({
     });
     realtimeIntegration.emitActivity({
       event: 'transfer-hold-released',
-      keys: ['transfers', 'transferStats', 'notifications'],
+      keys: transferStatusActivityKeys,
       userIds: [row.assignedAgent, row.sender, row.sourceAgent],
       roles: ['ADMIN', 'SUPER_ADMIN'],
       resourceType: 'Transfer',
@@ -824,5 +834,5 @@ module.exports = (config) => ({
     });
     res.json({success:true,data:row});
   }),
-  cancelTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A cancellation reason of 5–500 characters is required.');const cancelled=await withTransaction(async s=>{const t=await Transfer.findById(req.params.id).session(s);if(!t||!['PENDING_APPROVAL','APPROVED','ASSIGNED','ON_HOLD'].includes(t.status)||(t.status==='ON_HOLD'&&(t.statusBeforeHold==='PROCESSING'||(!t.statusBeforeHold&&t.assignedAgent))))throw new AppError('Transfer cannot be cancelled after processing or payout.',409);if(t.assignedAgent){const assignedAgentLock=await User.updateOne({_id:t.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session:s});if(assignedAgentLock.modifiedCount!==1)throw new AppError('Assigned agent account could not be locked for cancellation.',409);const w=await Wallet.findOne({agent:t.assignedAgent,currency:t.payoutCurrency}).session(s);if(!w||w.reservedMinor<t.payoutAmountMinor||w.availableMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor||w.version>=Number.MAX_SAFE_INTEGER)throw new AppError('Reservation inconsistency or wallet limit detected; contact a super administrator.',409);w.reservedMinor-=t.payoutAmountMinor;w.availableMinor+=t.payoutAmountMinor;w.version++;await w.save({session:s});const tx=`CAN-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:t.assignedAgent,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:t.assignedAgent,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id}], session: s });}const before={status:t.status};t.status='CANCELLED';t.statusBeforeHold=undefined;t.cancelledReason=reason;await t.save({session:s});await audit(req,'TRANSFER_CANCELLED','Transfer',t.id,before,{status:t.status},reason,s);const notifyIds=[t.assignedAgent,t.sender,t.sourceAgent,t.createdBy].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer cancelled',message:`Transfer ${t.reference} was cancelled. Reason: ${reason}`,type:'TRANSFER'})),{session:s,ordered:true});return t;});realtimeIntegration.emitActivity({event:'transfer-cancelled',keys:['transfers','transferStats','payments','receipts','notifications'],userIds:[cancelled.assignedAgent,cancelled.sender,cancelled.sourceAgent,cancelled.createdBy],roles:['ADMIN','SUPER_ADMIN'],resourceType:'Transfer',resourceId:cancelled.id});res.json({success:true,message:'Transfer cancelled; any wallet reservation was released.'});})
+  cancelTransfer: asyncHandler(async(req,res)=>{const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A cancellation reason of 5–500 characters is required.');const cancelled=await withTransaction(async s=>{const t=await Transfer.findById(req.params.id).session(s);if(!t||!['PENDING_APPROVAL','APPROVED','ASSIGNED','ON_HOLD'].includes(t.status)||(t.status==='ON_HOLD'&&(t.statusBeforeHold==='PROCESSING'||(!t.statusBeforeHold&&t.assignedAgent))))throw new AppError('Transfer cannot be cancelled after processing or payout.',409);if(t.assignedAgent){const assignedAgentLock=await User.updateOne({_id:t.assignedAgent,role:'AGENT'},{$inc:{financialActivityVersion:1}},{session:s});if(assignedAgentLock.modifiedCount!==1)throw new AppError('Assigned agent account could not be locked for cancellation.',409);const w=await Wallet.findOne({agent:t.assignedAgent,currency:t.payoutCurrency}).session(s);if(!w||w.reservedMinor<t.payoutAmountMinor||w.availableMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor||w.version>=Number.MAX_SAFE_INTEGER)throw new AppError('Reservation inconsistency or wallet limit detected; contact a super administrator.',409);w.reservedMinor-=t.payoutAmountMinor;w.availableMinor+=t.payoutAmountMinor;w.version++;await w.save({session:s});const tx=`CAN-${t.reference}-${crypto.randomBytes(4).toString('hex')}`;await postLedgerTransaction({ lines: [{transactionId:tx,account:'AGENT_WALLET_RESERVED',owner:t.assignedAgent,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id},{transactionId:tx,account:'AGENT_WALLET_AVAILABLE',owner:t.assignedAgent,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'RESERVATION_RELEASE',reference:t.reference,createdBy:req.user._id}], session: s });}const before={status:t.status};t.status='CANCELLED';t.statusBeforeHold=undefined;t.cancelledReason=reason;await t.save({session:s});await audit(req,'TRANSFER_CANCELLED','Transfer',t.id,before,{status:t.status},reason,s);const notifyIds=[t.assignedAgent,t.sender,t.sourceAgent,t.createdBy].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer cancelled',message:`Transfer ${t.reference} was cancelled. Reason: ${reason}`,type:'TRANSFER'})),{session:s,ordered:true});return t;});realtimeIntegration.emitActivity({event:'transfer-cancelled',keys:transferFinancialActivityKeys,userIds:[cancelled.assignedAgent,cancelled.sender,cancelled.sourceAgent,cancelled.createdBy],roles:['ADMIN','SUPER_ADMIN'],resourceType:'Transfer',resourceId:cancelled.id});res.json({success:true,message:'Transfer cancelled; any wallet reservation was released.'});})
 });

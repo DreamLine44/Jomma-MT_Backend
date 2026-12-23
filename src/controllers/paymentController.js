@@ -61,7 +61,7 @@ module.exports = (config) => ({
     });
     realtimeIntegration.emitActivity({
       event: 'payment-recorded',
-      keys: ['payments', 'receipts', 'transfers', 'transferStats', 'notifications'],
+      keys: ['payments', 'receipts', 'transfers', 'transferStats', 'notifications', 'wallets', 'summary', 'ledger', 'audit'],
       userIds: [result.sender, result.sourceAgent, result.assignedAgent],
       roles: ['ADMIN', 'SUPER_ADMIN'],
       resourceType: 'Transfer',
