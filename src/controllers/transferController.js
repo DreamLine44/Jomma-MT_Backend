@@ -649,6 +649,7 @@ module.exports = (config) => ({
   assignTransfer: asyncHandler(async(req,res)=>{
     const {agentId}=req.body;
     if(!isValidObjectId(agentId))throw new AppError('A valid agentId is required.');
+    let previousAgentIdForRealtime=null;
     const row=await withTransaction(async session=>{
       const transfer=await Transfer.findById(req.params.id).session(session);
       if(!transfer||!['PENDING_APPROVAL','APPROVED','ASSIGNED'].includes(transfer.status)) {
@@ -676,6 +677,7 @@ module.exports = (config) => ({
         return transfer;
       }
 
+      previousAgentIdForRealtime=transfer.assignedAgent||null;
       const agentLock=await User.updateOne({_id:agentId,role:'AGENT',status:'ACTIVE'},{$inc:{financialActivityVersion:1}},{session});
       if(agentLock.modifiedCount!==1)throw new AppError('The selected agent is no longer active.',409);
       if(transfer.assignedAgent){
@@ -732,7 +734,7 @@ module.exports = (config) => ({
     realtimeIntegration.emitActivity({
       event: 'transfer-assigned',
       keys: transferFinancialActivityKeys,
-      userIds: [row.assignedAgent, row.sender, row.sourceAgent],
+      userIds: [row.assignedAgent, previousAgentIdForRealtime, row.sender, row.sourceAgent],
       roles: ['ADMIN', 'SUPER_ADMIN'],
       resourceType: 'Transfer',
       resourceId: row.id
@@ -772,7 +774,7 @@ module.exports = (config) => ({
     const notifyIds=[t.sender,t.sourceAgent,t.createdBy].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
     if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer accepted',message:`Transfer ${t.reference} was accepted by its assigned agent; its payout funds are now committed.`,type:'TRANSFER'})),{session:s,ordered:true});
     return t;
-  });realtimeIntegration.emitActivity({event:'transfer-accepted',keys:transferFinancialActivityKeys,userIds:[row.assignedAgent,row.sender,row.sourceAgent],roles:['ADMIN','SUPER_ADMIN'],resourceType:'Transfer',resourceId:row.id});res.json({success:true,data:row});}),
+  });realtimeIntegration.emitActivity({event:'transfer-accepted',keys:transferFinancialActivityKeys,userIds:[row.assignedAgent,row.sender,row.sourceAgent,row.createdBy],roles:['ADMIN','SUPER_ADMIN'],resourceType:'Transfer',resourceId:row.id});res.json({success:true,data:row});}),
   holdTransfer: asyncHandler(async(req,res)=>{
     const reason=String(req.body.reason||'').trim();
     if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required to place a transfer on hold.');
@@ -796,7 +798,7 @@ module.exports = (config) => ({
     realtimeIntegration.emitActivity({
       event: 'transfer-held',
       keys: transferStatusActivityKeys,
-      userIds: [row.assignedAgent, row.sender, row.sourceAgent],
+      userIds: [row.assignedAgent, row.sender, row.sourceAgent, row.createdBy],
       roles: ['ADMIN', 'SUPER_ADMIN'],
       resourceType: 'Transfer',
       resourceId: row.id
@@ -827,7 +829,7 @@ module.exports = (config) => ({
     realtimeIntegration.emitActivity({
       event: 'transfer-hold-released',
       keys: transferStatusActivityKeys,
-      userIds: [row.assignedAgent, row.sender, row.sourceAgent],
+      userIds: [row.assignedAgent, row.sender, row.sourceAgent, row.createdBy],
       roles: ['ADMIN', 'SUPER_ADMIN'],
       resourceType: 'Transfer',
       resourceId: row.id

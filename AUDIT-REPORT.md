@@ -1,5 +1,15 @@
 # Jomma-MT — Re-audit and hardening report (updated 2026-12-22)
 
+## 2026-12-23 audit continuation
+
+- Corrected administrator-created transfers to remain pending until an administrator explicitly approves them, while keeping agent reservations and approval notifications intact.
+- Made explicit refreshes and realtime-triggered fetches bypass stale in-flight GET responses. Per-resource request sequencing prevents an unrelated refresh from discarding valid results or leaving the initial workspace load stuck.
+- Removed periodic REST fallback polling in favor of authenticated WebSocket activity updates, enabled realtime by default in sample configuration, and corrected the local frontend/backend realtime overrides that had explicitly disabled it. WebSocket connection failures are surfaced to the user; manual Refresh remains available.
+- Expanded realtime activity keys and recipient routing so funding confirmation/disputes/cancellations, wallet adjustments, transfer status changes, payouts, and affected users' notifications refresh the relevant records, balances, ledger, and audit history.
+- Prevented wallet funding confirmation and adjustments from overflowing the wallet accounting version, without changing balances or creating partial financial records.
+- Regression suites passed: frontend 43 tests across 10 files; backend 167 unit tests; frontend lint/build; backend syntax and import checks; both project diffs pass `git diff --check`.
+- Replica-set integration behavior and deployment WebSocket support still require `TEST_MONGODB_URI` and the target deployment environment; neither is verified by local unit tests.
+
 ## 2026-12-22 latest verification
 
 - The backend full unit suite passed: 163 tests. Backend syntax and local-import checks passed.
