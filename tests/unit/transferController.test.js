@@ -403,64 +403,87 @@ test('CSV exports require administrators to have transfer-read permission', asyn
   assert.equal(find.mock.calls.length, 0);
 });
 
-test('receipt archive contains approved participant receipts and is sent as a private ZIP', async t => {
-  const record = {
-    _id: 'transfer-id',
-    reference: 'TRF-ARCHIVE-1',
+test('payout CSV exports are paid-only and scoped to the assigned agent', async t => {
+  let filter;
+  const query = {
+    select() { return this; },
+    populate() { return this; },
+    sort() { return this; },
+    lean() { return this; },
+    cursor() { return Readable.from([]); }
+  };
+  t.mock.method(Transfer, 'find', value => { filter = value; return query; });
+  const response = new Writable({ write(chunk, encoding, callback) { callback(); } });
+  const headers = {};
+  response.setHeader = (name, value) => { headers[name.toLowerCase()] = value; };
+  const controller = transferController({});
+
+  await controller.exportTransfersCsv({
+    user: { role: 'AGENT', _id: 'agent-id' },
+    query: { scope: 'payouts', sortBy: 'createdAt', sortOrder: 'desc' }
+  }, response, error => { throw error; });
+
+  assert.deepEqual(filter, { assignedAgent: 'agent-id', status: 'PAID' });
+  assert.equal(headers['content-type'], 'text/csv; charset=utf-8');
+  assert.equal(headers['content-disposition'], 'attachment; filename=JT-Transfer-payouts.csv');
+  assert.equal(headers['cache-control'], 'private, no-store');
+});
+
+test('customers cannot export payout records', async t => {
+  const find = t.mock.method(Transfer, 'find', () => assert.fail('Customer payout data must not be queried.'));
+  const controller = transferController({});
+
+  await assert.rejects(controller.exportTransfersCsv({
+    user: { role: 'CUSTOMER', _id: 'customer-id' },
+    query: { scope: 'payouts' }
+  }, {}, error => { throw error; }), /payout exports are unavailable to customer accounts/i);
+
+  assert.equal(find.mock.calls.length, 0);
+});
+
+test('eligible transfer receipts download as an individual PDF', async t => {
+  const row = {
+    reference: 'TRF-PDF-1',
     status: 'PAID',
     createdAt: new Date('2026-01-15T12:00:00.000Z'),
+    sender: 'customer-id',
     senderName: 'Customer Example',
+    senderPhone: '+34123456789',
     recipientName: 'Recipient Example',
-    recipientPhone: '+220 7654321',
+    recipientPhone: '+2207654321',
     sourceAmountMinor: 1234,
     sourceCurrency: 'EUR',
     payoutAmountMinor: 5678,
     payoutCurrency: 'GMD',
     exchangeRate: 4.6
   };
-  let filter;
-  const cursor = Readable.from([record]);
-  cursor.close = async () => {};
-  const query = {
-    select() { return this; },
+  const transferQuery = {
     populate() { return this; },
-    sort() { return this; },
-    lean() { return this; },
-    cursor() { return cursor; }
+    then(resolve, reject) { return Promise.resolve(row).then(resolve, reject); }
   };
-  t.mock.method(Transfer, 'countDocuments', async value => { filter = value; return 1; });
-  t.mock.method(Transfer, 'find', () => query);
+  t.mock.method(Transfer, 'findById', () => transferQuery);
   t.mock.method(BusinessSettings, 'findById', () => ({
-    lean: async () => ({
-      businessName: 'Jomma-MT',
-      businessAddress: 'Main Street',
-      businessPhone: '+220 0000000'
-    })
+    lean: async () => ({ businessName: 'Jomma-MT' })
   }));
-  const chunks = [];
-  const response = new Writable({
-    write(chunk, encoding, callback) {
-      chunks.push(Buffer.from(chunk));
-      callback();
-    }
-  });
   const headers = {};
-  response.setHeader = (name, value) => { headers[name.toLowerCase()] = value; };
+  let pdf;
+  const response = {
+    setHeader(name, value) { headers[name.toLowerCase()] = value; },
+    send(value) { pdf = value; }
+  };
   const controller = transferController({});
 
-  await controller.exportReceiptArchive({
-    user: { role: 'CUSTOMER', _id: 'customer-id', id: 'customer-id' },
-    query: { fromDate: '2026-01-01', toDate: '2026-01-31' },
+  await controller.downloadReceipt({
+    params: { id: '507f1f77bcf86cd799439011' },
+    user: { role: 'CUSTOMER', id: 'customer-id' },
     get: () => 'en'
   }, response, error => { throw error; });
 
-  const archive = Buffer.concat(chunks);
-  assert.equal(filter.sender, 'customer-id');
-  assert.equal(filter.createdAt.$lt.toISOString(), '2026-02-01T00:00:00.000Z');
-  assert.equal(headers['content-type'], 'application/zip');
+  assert.equal(headers['content-type'], 'application/pdf');
+  assert.equal(headers['content-disposition'], 'attachment; filename=JT-Transfer-TRF-PDF-1.pdf');
   assert.equal(headers['cache-control'], 'private, no-store');
-  assert.equal(archive.subarray(0, 4).toString('hex'), '504b0304');
-  assert.ok(archive.includes(Buffer.from('TRF-ARCHIVE-1')));
+  assert.ok(Buffer.isBuffer(pdf));
+  assert.ok(pdf.toString('latin1').startsWith('%PDF-1.4'));
 });
 
 test('does not issue receipts for transfers cancelled before approval', async t => {

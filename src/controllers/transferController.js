@@ -1,9 +1,8 @@
 const { CURRENCIES, TRANSFER_STATUSES } = require('../constants/domain');
 const { isValidObjectId, pagination } = require('../validators/commonValidators');
 const { Readable } = require('node:stream');
-const { finished, pipeline } = require('node:stream/promises');
+const { pipeline } = require('node:stream/promises');
 const crypto = require('crypto');
-const yazl = require('yazl');
 const Transfer = require('../models/Transfer');
 const TransferArchive = require('../models/TransferArchive');
 const User = require('../models/User');
@@ -150,18 +149,25 @@ function parseDateFilter(value, label) {
   return parsed;
 }
 
-function buildTransferQuery(req, { receiptsOnly = false } = {}) {
+function buildTransferQuery(req, { receiptsOnly = false, payoutsOnly = false } = {}) {
   const filter = {};
-  if (req.user.role === 'AGENT') filter.$and = [{ $or: [{ assignedAgent: req.user._id }, { sourceAgent: req.user._id }] }];
+  if (req.user.role === 'AGENT') {
+    if (payoutsOnly) filter.assignedAgent = req.user._id;
+    else filter.$and = [{ $or: [{ assignedAgent: req.user._id }, { sourceAgent: req.user._id }] }];
+  }
   if (req.user.role === 'CUSTOMER') filter.sender = req.user._id;
 
+  if (payoutsOnly) filter.status = 'PAID';
   if (receiptsOnly) {
     filter.$or = [
       { status: { $in: ['APPROVED', 'ASSIGNED', 'PROCESSING', 'ON_HOLD', 'PAID'] } },
       { status: 'CANCELLED', approvedAt: { $exists: true, $ne: null } }
     ];
   }
-  if (req.query.status !== undefined) {
+  if (req.query.status !== undefined && payoutsOnly && req.query.status !== 'PAID') {
+    throw new AppError('Payout exports only include paid transfers.');
+  }
+  if (req.query.status !== undefined && !payoutsOnly) {
     if (typeof req.query.status !== 'string') throw new AppError('Invalid transfer status filter.');
     if (req.query.status === 'ACTIVE') {
       filter.status = { $in: ['PENDING_APPROVAL', 'APPROVED', 'ASSIGNED', 'PROCESSING', 'ON_HOLD'] };
@@ -443,9 +449,10 @@ module.exports = (config) => ({
   exportTransfersCsv: asyncHandler(async (req, res) => {
     requireTransferRead(req);
     const scope = req.query.scope === undefined ? 'all' : req.query.scope;
-    if (!['all', 'receipts'].includes(scope)) throw new AppError('Invalid transfer export scope.');
+    if (!['all', 'receipts', 'payouts'].includes(scope)) throw new AppError('Invalid transfer export scope.');
     if (scope === 'receipts' && req.user.role !== 'CUSTOMER') throw new AppError('Receipt-only exports are available to customer accounts.', 403);
-    const { filter, sort } = buildTransferQuery(req, { receiptsOnly: scope === 'receipts' });
+    if (scope === 'payouts' && req.user.role === 'CUSTOMER') throw new AppError('Payout exports are unavailable to customer accounts.', 403);
+    const { filter, sort } = buildTransferQuery(req, { receiptsOnly: scope === 'receipts', payoutsOnly: scope === 'payouts' });
     const cursor = Transfer.find(filter)
       .select('reference status createdAt approvedAt assignedAt acceptedAt paidAt senderName senderPhone recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency exchangeRate sourceAgent assignedAgent createdBy rejectedReason cancelledReason holdReason')
       .populate('sourceAgent', 'name')
@@ -455,47 +462,10 @@ module.exports = (config) => ({
       .lean()
       .cursor();
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-${scope === 'receipts' ? 'receipts' : 'transactions'}.csv`);
+    const exportName = scope === 'receipts' ? 'receipts' : scope === 'payouts' ? 'payouts' : 'transactions';
+    res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-${exportName}.csv`);
     res.setHeader('Cache-Control', 'private, no-store');
     await pipeline(Readable.from(transferCsvRows(cursor)), res);
-  }),
-  exportReceiptArchive: asyncHandler(async (req, res) => {
-    requireTransferRead(req);
-    const { filter, sort } = buildTransferQuery(req, { receiptsOnly: true });
-    const total = await Transfer.countDocuments(filter);
-    if (!total) throw new AppError('No eligible receipts match the selected filters.', 404, 'RECEIPTS_NOT_FOUND');
-    const cursor = Transfer.find(filter)
-      .select('reference status createdAt approvedAt assignedAt acceptedAt paidAt senderName senderPhone recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency exchangeRate rateSource pricingOverrideReason recipientConfirmed payoutNote rejectedReason cancelledReason holdReason sourceAgent assignedAgent createdBy')
-      .populate('sourceAgent', 'name phone')
-      .populate('assignedAgent', 'name phone')
-      .populate('createdBy', 'name role')
-      .sort(sort)
-      .lean()
-      .cursor();
-    const businessBranding = await getBusinessBranding(config);
-    const zip = new yazl.ZipFile();
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename=JT-Transfer-receipts.zip');
-    res.setHeader('Cache-Control', 'private, no-store');
-    const responseDone = pipeline(zip.outputStream, res);
-
-    try {
-      for await (const transfer of cursor) {
-        const pdf = buildReceiptPdf(transfer, businessBranding, { language: getReceiptLanguage(req) });
-        const receiptStream = Readable.from([pdf]);
-        const safeReference = String(transfer.reference).replace(/[^A-Za-z0-9._-]/g, '_');
-        zip.addReadStream(receiptStream, `${safeReference}.pdf`, { compress: false, size: pdf.length });
-        await Promise.race([finished(receiptStream), responseDone]);
-      }
-      zip.end();
-      await responseDone;
-    } catch (error) {
-      zip.outputStream.destroy(error);
-      await responseDone.catch(() => {});
-      throw error;
-    } finally {
-      await cursor.close();
-    }
   }),
   getTransferSummary: asyncHandler(async(req,res)=>{
     if(req.user.role==='ADMIN'&&!(Array.isArray(req.user.permissions)&&req.user.permissions.includes('TRANSFERS_READ')))throw new AppError('Your account does not have transfer-reading permission.',403);
