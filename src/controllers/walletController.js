@@ -16,6 +16,7 @@ const {toMinorUnits,fromMinorUnits} = require('../utils/money');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const realtimeIntegration = require('../services/realtimeIntegration');
+const { buildWalletStatementPdf } = require('../utils/walletStatementPdf');
 
 function emitWalletActivity(event, record, { resourceType = 'WalletFunding', keys } = {}) {
   realtimeIntegration.emitActivity({
@@ -223,17 +224,21 @@ module.exports = (config) => ({
   exportWalletStatement: asyncHandler(async (req, res) => {
     const isAgent = req.user.role === 'AGENT';
     const agentId = isAgent ? req.user._id : req.params.agentId;
+    let accountName = isAgent ? req.user.name : '';
     if (!isAgent && !isValidObjectId(agentId)) throw new AppError('A valid wallet account ID is required.');
     const currency = req.query.currency;
     if (!CURRENCIES.includes(currency)) throw new AppError('Choose a supported wallet currency.');
+    const format = req.query.format === undefined ? 'csv' : String(req.query.format).toLowerCase();
+    if (!['csv', 'pdf'].includes(format)) throw new AppError('Statement format must be csv or pdf.');
     if (!isAgent) {
       const targetFilter = req.user.role === 'SUPER_ADMIN'
         ? { _id: agentId }
         : String(agentId) === String(req.user._id)
           ? { _id: agentId, role: { $in: ['SUPER_ADMIN', 'ADMIN'] } }
           : { _id: agentId, role: 'AGENT' };
-      const account = await User.findOne(targetFilter).select('_id').lean();
+      const account = await User.findOne(targetFilter).select('_id name').lean();
       if (!account) throw new AppError('Wallet account not found.', 404);
+      accountName = account.name;
     }
 
     const sinceLastFunding = req.query.sinceLastFunding === 'true';
@@ -326,6 +331,57 @@ module.exports = (config) => ({
       { $sort: { createdAt: sortOrder === 'asc' ? 1 : -1, '_id.transactionId': sortOrder === 'asc' ? 1 : -1 } }
     ]).cursor({ batchSize: 500 });
     const filenameId = String(agentId);
+    if (format === 'pdf') {
+      const rows = await cursor.toArray();
+      const opening = BigInt(openingBalanceMinor);
+      const closing = opening + BigInt(totals.netChangeMinor || 0);
+      let runningBalance = sortOrder === 'asc' ? opening : closing;
+      const events = rows.map(event => {
+        const change = BigInt(event.changeMinor || 0);
+        if (sortOrder === 'asc') runningBalance += change;
+        const type = event._id.entryType;
+        let activity = type;
+        let amount = 0;
+        if (type === 'WALLET_FUNDING') {
+          activity = 'Admin funding confirmed';
+          amount = (event.availableCreditMinor || 0) - (event.availableDebitMinor || 0);
+        } else if (type === 'WALLET_ADJUSTMENT') {
+          activity = 'Wallet adjustment';
+          amount = (event.availableCreditMinor || 0) - (event.availableDebitMinor || 0);
+        } else if (type === 'CUSTOMER_PAYOUT') {
+          activity = 'Agent payout';
+          amount = event.paidOutCreditMinor;
+        } else if (type === 'TRANSFER_ACCEPTANCE') {
+          activity = 'Transfer accepted';
+          amount = event.paidOutCreditMinor;
+        } else if (type === 'TRANSFER_RESERVATION') {
+          activity = 'Transfer funds reserved';
+          amount = event.reservedCreditMinor;
+        } else if (type === 'RESERVATION_RELEASE') {
+          activity = 'Reservation released';
+          amount = event.availableCreditMinor;
+        }
+        const row = { createdAt: event.createdAt, activity, amount: formatMinorUnits(amount), runningBalance: formatMinorUnits(runningBalance) };
+        if (sortOrder === 'desc') runningBalance -= change;
+        return row;
+      });
+      const pdf = buildWalletStatementPdf({
+        accountName,
+        currency,
+        openingBalance: formatMinorUnits(opening),
+        closingBalance: formatMinorUnits(closing),
+        totals: {
+          fundingMinor: formatMinorUnits(totals.fundingMinor),
+          adjustmentNetMinor: formatMinorUnits(totals.adjustmentNetMinor),
+          paidOutMinor: formatMinorUnits(totals.paidOutMinor)
+        },
+        events
+      });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-wallet-statement-${filenameId}-${currency}.pdf`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.send(pdf);
+    }
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-wallet-statement-${filenameId}-${currency}.csv`);
     res.setHeader('Cache-Control', 'private, no-store');
