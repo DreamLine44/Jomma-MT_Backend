@@ -7,7 +7,7 @@ const schema = new mongoose.Schema({
   businessName: { type: String, required: true, trim: true, minlength: 1, maxlength: 120 },
   businessAddress: { type: String, trim: true, maxlength: 300, default: '' },
   businessPhone: { type: String, trim: true, maxlength: 30, default: '' },
-  agentAgentChatEnabled: { type: Boolean, default: false },
+  chatEnabled: { type: Boolean, default: true },
   updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }
 }, { timestamps: true, strict: 'throw' });
 

@@ -3,7 +3,6 @@
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const User = require('../models/User');
-const Transfer = require('../models/Transfer');
 const BusinessSettings = require('../models/BusinessSettings');
 const Notification = require('../models/Notification');
 const AppError = require('../utils/AppError');
@@ -14,23 +13,10 @@ const { pagination } = require('../validators/commonValidators');
 const pairKeyFor = (a, b) => [String(a), String(b)].sort().join(':');
 const isAdmin = user => ['SUPER_ADMIN', 'ADMIN'].includes(user.role);
 
-async function hasTransactionBetween(a, b) {
-  return Boolean(await Transfer.exists({
-    $or: [
-      { assignedAgent: a, sourceAgent: b },
-      { assignedAgent: b, sourceAgent: a }
-    ]
-  }));
-}
-
 async function canChat(requester, target) {
-  if (isAdmin(requester) || isAdmin(target)) return true;
-  if (requester.role === 'AGENT' && target.role === 'AGENT') {
-    const settings = await BusinessSettings.findById('business-profile').lean();
-    if (settings?.agentAgentChatEnabled) return true;
-    return hasTransactionBetween(requester._id, target._id);
-  }
-  return true;
+  if (isAdmin(requester)) return true;
+  const settings = await BusinessSettings.findById('business-profile').lean();
+  return settings?.chatEnabled !== false;
 }
 
 async function participantConversation(req, conversationId) {
@@ -109,7 +95,7 @@ module.exports = () => ({
     if (!body || body.length > 4000) throw new AppError('Message must be between 1 and 4000 characters.', 400);
     const recipientId = conversation.participants.find(id => String(id) !== String(req.user._id));
     const recipient = await User.findById(recipientId);
-    if (!recipient || !await canChat(req.user, recipient)) throw new AppError('Chat is not allowed for these accounts.', 403, 'CHAT_NOT_ALLOWED');
+    if (!recipient || recipient.status !== 'ACTIVE' || !await canChat(req.user, recipient)) throw new AppError('Chat is not allowed for these accounts.', 403, 'CHAT_NOT_ALLOWED');
     const message = await Message.create({ conversation: conversation._id, sender: req.user._id, body, readBy: [req.user._id] });
     conversation.lastMessage = body;
     conversation.lastMessageAt = message.createdAt;
@@ -139,3 +125,5 @@ module.exports = () => ({
     res.json({ success: true });
   })
 });
+
+module.exports.canChat = canChat;

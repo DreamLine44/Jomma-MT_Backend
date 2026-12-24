@@ -14,18 +14,18 @@ test('validates required name, optional contact fields and normalized settings',
     businessName: 'Jomma Transfers',
     businessAddress: '12 Main Street',
     businessPhone: '+220 123 4567',
-    agentAgentChatEnabled: false
+    chatEnabled: true
   });
   assert.deepEqual(controller.validateSettings({
     businessName: 'Jomma',
     businessAddress: '',
     businessPhone: ''
-  }), { businessName: 'Jomma', businessAddress: '', businessPhone: '', agentAgentChatEnabled: false });
+  }), { businessName: 'Jomma', businessAddress: '', businessPhone: '', chatEnabled: true });
   assert.equal(controller.validateSettings({
     businessName: 'Jomma',
     businessAddress: '',
     businessPhone: ''
-  }, true).agentAgentChatEnabled, true);
+  }, false).chatEnabled, false);
 });
 
 test('rejects invalid business profile values instead of silently ignoring them', () => {
@@ -55,7 +55,7 @@ test('uses environment branding until the profile is first saved', () => {
     businessName: 'Configured Business',
     businessAddress: 'Configured Address',
     businessPhone: '+220 0000000',
-    agentAgentChatEnabled: false,
+    chatEnabled: true,
     updatedAt: null
   });
 });
