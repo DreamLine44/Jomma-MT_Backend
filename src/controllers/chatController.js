@@ -15,11 +15,10 @@ const pairKeyFor = (a, b) => [String(a), String(b)].sort().join(':');
 const isAdmin = user => ['SUPER_ADMIN', 'ADMIN'].includes(user.role);
 
 async function hasTransactionBetween(a, b) {
-  const fields = ['assignedAgent', 'sourceAgent', 'createdBy', 'sender'];
   return Boolean(await Transfer.exists({
-    $and: [
-      { $or: fields.map(field => ({ [field]: a })) },
-      { $or: fields.map(field => ({ [field]: b })) }
+    $or: [
+      { assignedAgent: a, sourceAgent: b },
+      { assignedAgent: b, sourceAgent: a }
     ]
   }));
 }
