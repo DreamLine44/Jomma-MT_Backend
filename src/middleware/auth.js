@@ -89,6 +89,8 @@ function allowRoles(...roles) {
     }
 
     if (req.user.role === 'ADMIN') {
+      const path = `${req.baseUrl || ''}${req.path || ''}`.replace(/\/$/, '');
+      if (path.endsWith('/wallets/summary')) return next();
       const permission = requiredPermission(req);
       const permissions = Array.isArray(req.user.permissions) ? req.user.permissions : [];
       if (!permission || !permissions.includes(permission)) {
