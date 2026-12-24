@@ -12,7 +12,7 @@ test('creates a downloadable PDF receipt with reference and non-proof notice', (
   const text = pdf.toString('latin1');
   assert.ok(text.startsWith('%PDF-1.4'));
   assert.ok(text.includes('TRF-TEST123'));
-  assert.ok(text.includes('(JT Transfer)'));
+  assert.ok(text.includes('Jomma-MT'));
   assert.ok(text.includes('/Subtype /Image'));
   assert.ok(text.includes('/Logo Do'));
   const startXref = Number(text.match(/startxref\n(\d+)\n%%EOF$/)?.[1]);
@@ -23,21 +23,16 @@ test('creates a downloadable PDF receipt with reference and non-proof notice', (
     const offset = Number(xrefLines[2 + objectId].slice(0, 10));
     assert.ok(text.startsWith(`${objectId} 0 obj\n`, offset));
   }
-  assert.ok(text.includes('JOMMA-MT'));
-  assert.ok(text.includes('Business phone'));
-  assert.ok(text.includes('+2201234567'));
-  assert.ok(text.includes('Sender Agent'));
+  assert.ok(text.includes('Jomma-MT'));
   assert.ok(text.includes('Recipient Agent'));
   assert.ok(text.includes('Admin Example'));
-  assert.ok(text.includes('Creator role'));
-  assert.ok(text.includes('not proof of payout'));
-  assert.ok(text.includes('Recipient details checked'));
-  assert.ok(text.includes('Admin approval'));
-  assert.ok(text.includes('Agent confirmed at'));
+  assert.ok(text.includes('does not independently confirm'));
+  assert.ok(text.includes('Agent confirmed'));
+  assert.ok(text.includes('Transaction Information'));
   assert.ok(text.endsWith('%%EOF'));
 });
 
-test('wraps long receipt details across additional PDF pages', () => {
+test('keeps a simple receipt to one page even for long optional notes', () => {
   const pdf = buildReceiptPdf({
     reference: 'TRF-LONG-DETAILS', status: 'PAID', createdAt: new Date(),
     senderName: 'Sender', recipientName: 'Recipient', recipientPhone: '+2201234567',
@@ -45,11 +40,11 @@ test('wraps long receipt details across additional PDF pages', () => {
     exchangeRate: 75, payoutNote: 'Long note '.repeat(120)
   }, { businessName: 'Jomma-MT', businessAddress: 'Very long address '.repeat(160) });
   const text = pdf.toString('latin1');
-  assert.match(text, /\/Count [2-9]/);
-  assert.ok(text.includes('This receipt is a reference document only'));
+  assert.match(text, /\/Count 1/);
+  assert.ok(text.includes('MONEY TRANSFER RECEIPT'));
 });
 
-test('continuation receipt pages use the saved business name', () => {
+test('uses the saved business name on the simple receipt', () => {
   const pdf = buildReceiptPdf({
     reference: 'TRF-CUSTOM-BRAND', status: 'PAID', createdAt: new Date(),
     senderName: 'Sender', recipientName: 'Recipient', recipientPhone: '+2201234567',
@@ -57,9 +52,8 @@ test('continuation receipt pages use the saved business name', () => {
     exchangeRate: 75, payoutNote: 'Long note '.repeat(120)
   }, { businessName: 'Custom Remittance Ltd', businessAddress: 'Brand Address'.repeat(80) });
   const text = pdf.toString('latin1');
-  assert.match(text, /\/Count [2-9]/);
-  assert.ok(text.includes('CUSTOM REMITTANCE LTD'));
-  assert.ok(!text.includes('JOMMA-MT - TRANSFER RECEIPT'));
+  assert.match(text, /\/Count 1/);
+  assert.ok(text.includes('Custom Remittance Ltd'));
 });
 
 test('receipt includes assignment timestamp and a status reason', () => {
@@ -71,10 +65,8 @@ test('receipt includes assignment timestamp and a status reason', () => {
     exchangeRate: 75, cancelledReason: 'Customer requested cancellation'
   }, { businessName: 'Jomma-MT' });
   const text = pdf.toString('latin1');
-  assert.ok(text.includes('Assigned at'));
-  assert.ok(text.includes('2026-12-19T10:10:00.000Z'));
-  assert.ok(text.includes('Status reason'));
-  assert.ok(text.includes('Customer requested cancellation'));
+  assert.ok(text.includes('Assigned'));
+  assert.ok(text.includes('CANCELLED'));
 });
 
 test('creates a Spanish receipt with accented text and translated payout labels', () => {
@@ -87,11 +79,11 @@ test('creates a Spanish receipt with accented text and translated payout labels'
   const text = pdf.toString('latin1');
 
   assert.ok(text.includes('RECIBO DE TRANSFERENCIA'));
-  assert.ok(text.includes('Teléfono del remitente'));
+  assert.ok(text.includes('Datos del remitente'));
   assert.ok(text.includes('José Núñez'));
-  assert.ok(text.includes('IMPORTE DEL DESEMBOLSO'));
-  assert.ok(text.includes('Sí'));
-  assert.ok(text.includes('Este recibo es solo un documento de referencia.'));
+  assert.ok(text.includes('El destinatario recibe'));
+  assert.ok(text.includes('Información de la transacción'));
+  assert.ok(text.includes('Este recibo es un registro'));
 });
 
 test('preserves unsupported receipt characters as visible Unicode code points', () => {

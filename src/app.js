@@ -116,6 +116,7 @@ function createApp(config) {
   app.use('/api/v1/ledger', require('./routes/ledgerRoutes')(config));
   app.use('/api/v1/audit-logs', require('./routes/auditRoutes')(config));
   app.use('/api/v1/notifications', require('./routes/notificationRoutes')(config));
+  app.use('/api/v1/chat', require('./routes/chatRoutes')(config));
 
   app.use((req, res, next) => next(new AppError('Route not found.', 404, 'NOT_FOUND')));
   app.use(errorHandler);

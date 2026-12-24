@@ -11,22 +11,27 @@ function publicSettings(settings, config) {
     businessName: settings?.businessName ?? config.businessName ?? 'JT Transfer',
     businessAddress: settings?.businessAddress ?? config.businessAddress ?? '',
     businessPhone: settings?.businessPhone ?? config.businessPhone ?? '',
+    agentAgentChatEnabled: settings?.agentAgentChatEnabled ?? false,
     updatedAt: settings?.updatedAt || null
   };
 }
 
-function validateSettings(body) {
-  const allowed = ['businessName', 'businessAddress', 'businessPhone'];
+function validateSettings(body, fallbackAgentAgentChatEnabled = false) {
+  const allowed = ['businessName', 'businessAddress', 'businessPhone', 'agentAgentChatEnabled'];
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
     Object.keys(body).some(key => !allowed.includes(key)) ||
-    allowed.some(key => typeof body[key] !== 'string')) {
-    throw new AppError('Provide a business name, address and phone as text values.');
+    ['businessName', 'businessAddress', 'businessPhone'].some(key => typeof body[key] !== 'string') ||
+    (Object.hasOwn(body, 'agentAgentChatEnabled') && typeof body.agentAgentChatEnabled !== 'boolean')) {
+    throw new AppError('Provide a business name, address and phone as text values and agent chat permission as a boolean.');
   }
 
   const settings = {
     businessName: body.businessName.trim(),
     businessAddress: body.businessAddress.trim(),
-    businessPhone: body.businessPhone.trim()
+    businessPhone: body.businessPhone.trim(),
+    agentAgentChatEnabled: Object.hasOwn(body, 'agentAgentChatEnabled')
+      ? body.agentAgentChatEnabled === true
+      : fallbackAgentAgentChatEnabled === true
   };
   if (!settings.businessName || settings.businessName.length > 120 ||
     settings.businessAddress.length > 300 ||
@@ -44,20 +49,24 @@ const createBusinessSettingsController = config => ({
   }),
 
   updateBusinessSettings: asyncHandler(async (req, res) => {
-    const settings = validateSettings(req.body);
-
     const updated = await withTransaction(async session => {
       const current = await BusinessSettings.findById('business-profile').session(session);
+      const settings = validateSettings(
+        req.body,
+        current ? current.agentAgentChatEnabled === true : false
+      );
       const before = current
         ? {
           businessName: current.businessName,
           businessAddress: current.businessAddress,
-          businessPhone: current.businessPhone
+          businessPhone: current.businessPhone,
+          agentAgentChatEnabled: current.agentAgentChatEnabled
         }
         : {
           businessName: config.businessName || 'JT Transfer',
           businessAddress: config.businessAddress || '',
-          businessPhone: config.businessPhone || ''
+          businessPhone: config.businessPhone || '',
+          agentAgentChatEnabled: false
         };
       const result = await BusinessSettings.findOneAndUpdate(
         { _id: 'business-profile' },

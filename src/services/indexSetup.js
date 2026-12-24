@@ -13,7 +13,9 @@ const APPLICATION_MODELS = [
   require('../models/AuditLog'),
   require('../models/AuthSession'),
   require('../models/DeliveryOutbox'),
-  require('../models/BusinessSettings')
+  require('../models/BusinessSettings'),
+  require('../models/Conversation'),
+  require('../models/Message')
 ];
 
 const REQUIRED_UNIQUE_INDEXES = [

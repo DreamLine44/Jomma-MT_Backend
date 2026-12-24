@@ -11,7 +11,9 @@ const REALTIME_ALLOWED_KEYS = Object.freeze([
   'wallets',
   'summary',
   'ledger',
-  'audit'
+  'audit',
+  'chats',
+  'chatUnreadCount'
 ]);
 
 function filterRealtimeKeys(keys) {
