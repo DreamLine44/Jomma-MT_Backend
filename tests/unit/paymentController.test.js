@@ -25,7 +25,7 @@ function invoke(handler, req) {
   });
 }
 
-test('recording an accepted payout does not debit the agent wallet a second time', async t => {
+test('recording a payout debits the reserved wallet exactly once at customer payout', async t => {
   mockTransaction(t);
   const agentId = new mongoose.Types.ObjectId();
   const transferId = new mongoose.Types.ObjectId();
@@ -46,8 +46,9 @@ test('recording an accepted payout does not debit the agent wallet a second time
   t.mock.method(Transfer, 'findOne', filter => ({
     session: async () => filter.payoutIdempotencyKey ? null : transfer
   }));
-  t.mock.method(Wallet, 'findOne', () => assert.fail('Funds were already committed when the agent accepted the transfer.'));
-  t.mock.method(LedgerEntry, 'create', () => assert.fail('Acceptance already posted the wallet ledger movement.'));
+  const wallet = { reservedMinor: 1250, paidOutMinor: 0, version: 1, save: async () => {} };
+  t.mock.method(Wallet, 'findOne', () => ({ session: async () => wallet }));
+  t.mock.method(LedgerEntry, 'create', async () => []);
   t.mock.method(AuditLog, 'create', async () => []);
   const notificationCreate = t.mock.method(Notification, 'create', async () => []);
   const controller = paymentController({});
@@ -67,6 +68,9 @@ test('recording an accepted payout does not debit the agent wallet a second time
   assert.equal(response.data.status, 'PAID');
   assert.equal(transfer.status, 'PAID');
   assert.equal(transfer.recipientConfirmed, true);
+  assert.equal(wallet.reservedMinor, 0);
+  assert.equal(wallet.paidOutMinor, 1250);
+  assert.equal(wallet.version, 2);
   assert.equal(notificationCreate.mock.calls[0].arguments[0][0].user.toString(), transfer.createdBy.toString());
 });
 

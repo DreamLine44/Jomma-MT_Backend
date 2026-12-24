@@ -348,11 +348,11 @@ test('agent confirmation moves an assigned transfer into processing', async t =>
   assert.equal(response.data.status, 'PROCESSING');
   assert.equal(transfer.status, 'PROCESSING');
   assert.ok(transfer.fundsCommittedAt instanceof Date);
-  assert.equal(wallet.reservedMinor, 0);
-  assert.equal(wallet.paidOutMinor, 1000);
+  assert.equal(wallet.reservedMinor, 1000);
+  assert.equal(wallet.paidOutMinor, 0);
   assert.equal(wallet.availableMinor, 4000);
-  assert.equal(wallet.version, 2);
-  assert.equal(ledgerCreate.mock.calls.length, 1);
+  assert.equal(wallet.version, 1);
+  assert.equal(ledgerCreate.mock.calls.length, 0);
 });
 
 test('retrying agent confirmation returns the committed transfer without debiting again', async t => {

@@ -803,23 +803,13 @@ module.exports = (config) => ({
     if(agentLock.modifiedCount!==1)throw new AppError('Agent account is no longer active.',409);
     const wallet=await Wallet.findOne({agent:req.user._id,currency:t.payoutCurrency}).session(s);
     if(!wallet||wallet.reservedMinor<t.payoutAmountMinor)throw new AppError('The full transfer amount is not reserved in your wallet. Contact an administrator before accepting this transfer.',409,'INSUFFICIENT_FUNDS');
-    if(wallet.paidOutMinor>Number.MAX_SAFE_INTEGER-t.payoutAmountMinor||wallet.version>=Number.MAX_SAFE_INTEGER)throw new AppError('The wallet has reached its supported accounting limit. Contact a super administrator.',409,'WALLET_LIMIT_EXCEEDED');
     const previous=t.status;
     const acceptedAt=new Date();
-    wallet.reservedMinor-=t.payoutAmountMinor;
-    wallet.paidOutMinor+=t.payoutAmountMinor;
-    wallet.version++;
-    await wallet.save({session:s});
     t.status='PROCESSING';
     t.acceptedAt=acceptedAt;
     t.fundsCommittedAt=acceptedAt;
     await t.save({session:s});
-    const transactionId=`ACC-${t.reference}`;
-    await postLedgerTransaction({lines:[
-      {transactionId,account:'AGENT_WALLET_RESERVED',owner:req.user._id,currency:t.payoutCurrency,debitMinor:t.payoutAmountMinor,entryType:'TRANSFER_ACCEPTANCE',reference:t.reference,createdBy:req.user._id},
-      {transactionId,account:'AGENT_WALLET_PAID_OUT',owner:req.user._id,currency:t.payoutCurrency,creditMinor:t.payoutAmountMinor,entryType:'TRANSFER_ACCEPTANCE',reference:t.reference,createdBy:req.user._id}
-    ],session:s});
-    await audit(req,'TRANSFER_ACCEPTED','Transfer',t.id,{status:previous},{status:t.status,acceptedAt,fundsCommittedMinor:t.payoutAmountMinor},null,s);
+    await audit(req,'TRANSFER_ACCEPTED','Transfer',t.id,{status:previous},{status:t.status,acceptedAt,reservedMinor:t.payoutAmountMinor},null,s);
     const notifyIds=[t.sender,t.sourceAgent,t.createdBy].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
     if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer accepted',message:`Transfer ${t.reference} was accepted by its assigned agent; its payout funds are now committed.`,type:'TRANSFER'})),{session:s,ordered:true});
     return t;
