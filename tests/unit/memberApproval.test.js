@@ -7,6 +7,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const request = require('supertest');
 const AuditLog = require('../../src/models/AuditLog');
+const AuthSession = require('../../src/models/AuthSession');
 const User = require('../../src/models/User');
 const Wallet = require('../../src/models/Wallet');
 const authController = require('../../src/controllers/authController');
@@ -29,6 +30,8 @@ test('admin-created members can sign in and change their password while awaiting
   const password = 'short1!12345';
   const changedPassword = 'a-different-member-password';
   let walletCreateOptions;
+  let revokedSessionFilter;
+  let revokedSessionOptions;
   const user = {
     _id: '507f1f77bcf86cd799439011',
     id: '507f1f77bcf86cd799439011',
@@ -64,6 +67,11 @@ test('admin-created members can sign in and change their password while awaiting
     return [];
   });
   t.mock.method(AuditLog, 'create', async () => []);
+  t.mock.method(AuthSession, 'updateMany', async (filter, _update, options) => {
+    revokedSessionFilter = filter;
+    revokedSessionOptions = options;
+    return { modifiedCount: 1 };
+  });
 
   const config = {
     accessSecret: 'test-access-secret-at-least-32-characters',
@@ -123,6 +131,11 @@ test('admin-created members can sign in and change their password while awaiting
   assert.equal(changeResponse.body.data.status, 'ACTIVE');
   assert.equal(user.status, 'ACTIVE');
   assert.equal(await bcrypt.compare(changedPassword, user.passwordHash), true);
+  assert.deepEqual(revokedSessionFilter, {
+    user: user._id,
+    revokedAt: { $exists: false }
+  });
+  assert.equal(revokedSessionOptions?.session !== undefined, true);
 
   const shortUnicodeChange = await request(app).post('/change-password').send({
     currentPassword: changedPassword,

@@ -12,6 +12,7 @@ module.exports = (config) => {
   router.get('/', controller.listTransfers);
   router.get('/summary', controller.getTransferSummary);
   router.get('/export', controller.exportTransfersCsv);
+  router.get('/export/pdf', controller.exportTransferReportPdf);
   router.get('/archive', allowRoles('SUPER_ADMIN', 'ADMIN', 'AGENT', 'CUSTOMER'), controller.listTransferArchive);
   router.get('/my/receipts', allowRoles('CUSTOMER'), controller.listMyReceipts);
   router.get('/reference/:reference/receipt', controller.downloadReceiptByReference);

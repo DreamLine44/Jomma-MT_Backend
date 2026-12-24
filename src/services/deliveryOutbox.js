@@ -7,29 +7,48 @@ function deriveKey(secret) {
   return crypto.createHash('sha256').update(`jomma-delivery-outbox\0${secret}`).digest();
 }
 
+function keyId(secret) {
+  return crypto.createHash('sha256').update(secret).digest('hex').slice(0, 32);
+}
+
 function encryptPayload(payload, secret) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', deriveKey(secret), iv);
   const ciphertext = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
   return JSON.stringify({
+    keyId: keyId(secret),
     iv: iv.toString('base64'),
     tag: cipher.getAuthTag().toString('base64'),
     data: ciphertext.toString('base64')
   });
 }
 
-function decryptPayload(ciphertext, secret) {
+function decryptPayload(ciphertext, secrets) {
   const envelope = JSON.parse(ciphertext);
-  const decipher = crypto.createDecipheriv(
-    'aes-256-gcm',
-    deriveKey(secret),
-    Buffer.from(envelope.iv, 'base64')
-  );
-  decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
-  return JSON.parse(Buffer.concat([
-    decipher.update(Buffer.from(envelope.data, 'base64')),
-    decipher.final()
-  ]).toString('utf8'));
+  const keys = [...new Set((Array.isArray(secrets) ? secrets : [secrets]).filter(secret => typeof secret === 'string' && secret))];
+  const matchingKeys = envelope.keyId
+    ? keys.filter(secret => keyId(secret) === envelope.keyId)
+    : keys;
+  if (!matchingKeys.length) throw new Error('No configured delivery encryption key can decrypt this payload.');
+
+  let lastError;
+  for (const secret of matchingKeys) {
+    try {
+      const decipher = crypto.createDecipheriv(
+        'aes-256-gcm',
+        deriveKey(secret),
+        Buffer.from(envelope.iv, 'base64')
+      );
+      decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
+      return JSON.parse(Buffer.concat([
+        decipher.update(Buffer.from(envelope.data, 'base64')),
+        decipher.final()
+      ]).toString('utf8'));
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
 }
 
 async function enqueuePasswordReset({ config, recipient, payload }) {
@@ -38,7 +57,7 @@ async function enqueuePasswordReset({ config, recipient, payload }) {
     type: 'PASSWORD_RESET',
     provider,
     recipient,
-    payloadCiphertext: encryptPayload(payload, config.refreshSecret),
+    payloadCiphertext: encryptPayload(payload, config.deliveryEncryptionSecret || config.refreshSecret),
     status: 'PENDING',
     attempts: 0,
     nextAttemptAt: new Date()
@@ -84,7 +103,11 @@ async function processDeliveryOutbox(config, limit = 20) {
     if (!row) continue;
     processed += 1;
     try {
-      const payload = decryptPayload(row.payloadCiphertext, config.refreshSecret);
+      const encryptionKeys = config.deliveryEncryptionKeys || [
+        config.deliveryEncryptionSecret,
+        config.refreshSecret
+      ].filter(Boolean);
+      const payload = decryptPayload(row.payloadCiphertext, encryptionKeys);
       let response;
       if (row.provider === 'WEBHOOK') {
         const targetUrl = row.type === 'NOTIFICATION'
@@ -93,7 +116,11 @@ async function processDeliveryOutbox(config, limit = 20) {
         if (!targetUrl) throw new Error('Webhook delivery URL is not configured.');
         response = await fetch(targetUrl, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': String(row._id),
+            'x-delivery-id': String(row._id)
+          },
           body: JSON.stringify(payload),
           signal: AbortSignal.timeout(5000)
         });
@@ -102,7 +129,8 @@ async function processDeliveryOutbox(config, limit = 20) {
           method: 'POST',
           headers: {
             authorization: `Bearer ${config.resendApiKey}`,
-            'content-type': 'application/json'
+            'content-type': 'application/json',
+            'idempotency-key': String(row._id)
           },
           body: JSON.stringify(payload),
           signal: AbortSignal.timeout(8000)

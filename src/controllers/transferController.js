@@ -15,12 +15,14 @@ const { postLedgerTransaction } = require('../services/ledgerService');
 const { withTransaction } = require('../services/transactionService');
 const { toMinorUnits, multiplyMinorByRate } = require('../utils/money');
 const { buildReceiptPdf } = require('../utils/receiptPdf');
+const { buildTransferReportPdf } = require('../utils/transferReportPdf');
 const ExchangeRate = require('../models/ExchangeRate');
 const BusinessSettings = require('../models/BusinessSettings');
 const realtimeIntegration = require('../services/realtimeIntegration');
 
 const transferStatusActivityKeys = ['transfers', 'transferStats', 'payments', 'receipts', 'notifications', 'audit'];
 const transferFinancialActivityKeys = [...transferStatusActivityKeys, 'wallets', 'summary', 'ledger'];
+const PDF_EXPORT_MAX_RECORDS = 500;
 
 async function getBusinessBranding(config) {
   const settings = await BusinessSettings.findById('business-profile').lean();
@@ -52,7 +54,7 @@ function transferVisibilityFilter(user) {
   return {};
 }
 
-function transferListPipeline(filter, sort, paging, userId, archiveView = null, prioritySort = false) {
+function transferListStages(filter, userId, archiveView = null, prioritySort = false) {
   const archiveField = archiveView === 'important' ? 'importantAt' : 'archivedAt';
   return [
     { $match: filter },
@@ -85,6 +87,12 @@ function transferListPipeline(filter, sort, paging, userId, archiveView = null, 
         }
       }
     }] : []),
+  ];
+}
+
+function transferListPipeline(filter, sort, paging, userId, archiveView = null, prioritySort = false) {
+  return [
+    ...transferListStages(filter, userId, archiveView, prioritySort),
     { $sort: sort },
     { $facet: { data: [{ $skip: paging.skip }, { $limit: paging.limit }], total: [{ $count: 'count' }] } }
   ];
@@ -452,41 +460,112 @@ module.exports = (config) => ({
     if (!['all', 'receipts', 'payouts'].includes(scope)) throw new AppError('Invalid transfer export scope.');
     if (scope === 'receipts' && req.user.role !== 'CUSTOMER') throw new AppError('Receipt-only exports are available to customer accounts.', 403);
     if (scope === 'payouts' && req.user.role === 'CUSTOMER') throw new AppError('Payout exports are unavailable to customer accounts.', 403);
-    const { filter, sort } = buildTransferQuery(req, { receiptsOnly: scope === 'receipts', payoutsOnly: scope === 'payouts' });
-    const cursor = Transfer.find(filter)
-      .select('reference status createdAt approvedAt assignedAt acceptedAt paidAt senderName senderPhone recipientName recipientPhone sourceAmountMinor sourceCurrency payoutAmountMinor payoutCurrency exchangeRate sourceAgent assignedAgent createdBy rejectedReason cancelledReason holdReason')
-      .populate('sourceAgent', 'name')
-      .populate('assignedAgent', 'name')
-      .populate('createdBy', 'name email role')
-      .sort(sort)
-      .lean()
-      .cursor();
+    const { filter, sort, prioritySort } = buildTransferQuery(req, { receiptsOnly: scope === 'receipts', payoutsOnly: scope === 'payouts' });
+    const cursor = Transfer.aggregate([
+      ...transferListStages(filter, req.user._id, null, prioritySort),
+      { $sort: sort },
+      {
+        $project: {
+          reference: 1, status: 1, createdAt: 1, approvedAt: 1, assignedAt: 1, acceptedAt: 1, paidAt: 1,
+          senderName: 1, senderPhone: 1, recipientName: 1, recipientPhone: 1, sourceAmountMinor: 1,
+          sourceCurrency: 1, payoutAmountMinor: 1, payoutCurrency: 1, exchangeRate: 1, sourceAgent: 1,
+          assignedAgent: 1, createdBy: 1, rejectedReason: 1, cancelledReason: 1, holdReason: 1
+        }
+      },
+      ...[
+        ['sourceAgent', { name: 1 }],
+        ['assignedAgent', { name: 1 }],
+        ['createdBy', { name: 1, email: 1, role: 1 }]
+      ].flatMap(([field, projection]) => [
+        {
+          $lookup: {
+            from: User.collection.name,
+            localField: field,
+            foreignField: '_id',
+            pipeline: [{ $project: projection }],
+            as: field
+          }
+        },
+        { $unwind: { path: `$${field}`, preserveNullAndEmptyArrays: true } }
+      ])
+    ]).cursor({ batchSize: 100 });
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     const exportName = scope === 'receipts' ? 'receipts' : scope === 'payouts' ? 'payouts' : 'transactions';
     res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-${exportName}.csv`);
     res.setHeader('Cache-Control', 'private, no-store');
     await pipeline(Readable.from(transferCsvRows(cursor)), res);
   }),
-  getTransferSummary: asyncHandler(async(req,res)=>{
-    if(req.user.role==='ADMIN'&&!(Array.isArray(req.user.permissions)&&req.user.permissions.includes('TRANSFERS_READ')))throw new AppError('Your account does not have transfer-reading permission.',403);
-    const filter={};
-    if(req.user.role==='AGENT')filter.$or=[{assignedAgent:req.user._id},{sourceAgent:req.user._id}];
-    if(req.user.role==='CUSTOMER')filter.sender=req.user._id;
-    const summaryStatuses=TRANSFER_STATUSES;
-    const countFilters=summaryStatuses.map(status=>({...filter,status}));
-    if(req.user.role==='AGENT'){
-      countFilters.push(
-        {assignedAgent:req.user._id,status:'ASSIGNED'},
-        {assignedAgent:req.user._id,status:'PROCESSING'}
-      );
+  exportTransferReportPdf: asyncHandler(async (req, res) => {
+    requireTransferRead(req);
+    const scope = req.query.scope === undefined ? 'all' : req.query.scope;
+    if (!['all', 'receipts', 'payouts'].includes(scope)) throw new AppError('Invalid transfer export scope.');
+    if (scope === 'receipts' && req.user.role !== 'CUSTOMER') throw new AppError('Receipt-only exports are available to customer accounts.', 403);
+    if (scope === 'payouts' && req.user.role === 'CUSTOMER') throw new AppError('Payout exports are unavailable to customer accounts.', 403);
+    const { filter, sort, prioritySort } = buildTransferQuery(req, { receiptsOnly: scope === 'receipts', payoutsOnly: scope === 'payouts' });
+    const records = await Transfer.aggregate([
+      ...transferListStages(filter, req.user._id, null, prioritySort),
+      { $sort: sort },
+      { $limit: PDF_EXPORT_MAX_RECORDS + 1 },
+      {
+        $project: {
+          reference: 1, status: 1, createdAt: 1, senderName: 1, senderPhone: 1,
+          recipientName: 1, recipientPhone: 1,
+          sourceAmountMinor: 1, sourceCurrency: 1, payoutAmountMinor: 1, payoutCurrency: 1
+        }
+      }
+    ]);
+    if (records.length > PDF_EXPORT_MAX_RECORDS) {
+      throw new AppError(`PDF reports are limited to ${PDF_EXPORT_MAX_RECORDS} records. Narrow your filters or download the CSV export.`, 413, 'PDF_EXPORT_LIMIT');
     }
-    const counts=await Promise.all([Transfer.countDocuments(filter),...countFilters.map(query=>Transfer.countDocuments(query))]);
-    const total=counts[0];
-    const byStatus=Object.fromEntries(summaryStatuses.map((status,index)=>[status,counts[index+1]]));
-    const assignedByStatus=req.user.role==='AGENT'
-      ?{ASSIGNED:counts[summaryStatuses.length+1],PROCESSING:counts[summaryStatuses.length+2]}
-      :{};
-    res.json({success:true,data:{total,byStatus,assignedByStatus}});
+    const branding = await getBusinessBranding(config);
+    const pdf = buildTransferReportPdf(records, {
+      businessName: branding.businessName,
+      language: getReceiptLanguage(req)
+    });
+    const exportName = scope === 'receipts' ? 'receipts' : scope === 'payouts' ? 'payouts' : 'transactions';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename=JT-Transfer-${exportName}.pdf`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Length', pdf.length);
+    res.send(pdf);
+  }),
+  getTransferSummary: asyncHandler(async(req,res)=>{
+    requireTransferRead(req);
+    const filter = {};
+    if (req.user.role === 'AGENT') filter.$or = [{ assignedAgent: req.user._id }, { sourceAgent: req.user._id }];
+    if (req.user.role === 'CUSTOMER') filter.sender = req.user._id;
+    const facets = {
+      total: [{ $count: 'count' }],
+      byStatus: [{ $group: { _id: '$status', count: { $sum: 1 } } }]
+    };
+    if (req.user.role === 'AGENT') {
+      facets.assignedByStatus = [
+        { $match: { assignedAgent: req.user._id, status: { $in: ['ASSIGNED', 'PROCESSING'] } } },
+        { $group: { _id: '$status', count: { $sum: 1 } } }
+      ];
+    }
+    const [summary = { total: [], byStatus: [], assignedByStatus: [] }] = await Transfer.aggregate([
+      ...transferListStages(filter, req.user._id),
+      { $facet: facets }
+    ]);
+    const byStatus = Object.fromEntries(TRANSFER_STATUSES.map(status => [
+      status,
+      summary.byStatus.find(entry => entry._id === status)?.count || 0
+    ]));
+    const assignedByStatus = req.user.role === 'AGENT'
+      ? Object.fromEntries(['ASSIGNED', 'PROCESSING'].map(status => [
+        status,
+        summary.assignedByStatus.find(entry => entry._id === status)?.count || 0
+      ]))
+      : {};
+    res.json({
+      success: true,
+      data: {
+        total: summary.total[0]?.count || 0,
+        byStatus,
+        assignedByStatus
+      }
+    });
   }),
   getTransfer: asyncHandler(async(req,res)=>{if(!isValidObjectId(req.params.id))throw new AppError('Invalid transfer ID.');if(req.user.role==='ADMIN'&&!(Array.isArray(req.user.permissions)&&req.user.permissions.includes('TRANSFERS_READ')))throw new AppError('Your account does not have transfer-reading permission.',403);const row=await Transfer.findById(req.params.id).populate('assignedAgent','name phone').populate('sourceAgent','name phone').populate('createdBy','name role');if(!row)throw new AppError('Transfer not found.',404);if(req.user.role==='AGENT'&&String(row.assignedAgent?._id)!==req.user.id&&String(row.sourceAgent?._id)!==req.user.id)throw new AppError('You cannot view this transfer.',403);if(req.user.role==='CUSTOMER'&&String(row.sender)!==req.user.id)throw new AppError('You cannot view this transfer.',403);res.json({success:true,data:row});}),
   listMyReceipts: asyncHandler(async (req, res) => {

@@ -19,11 +19,13 @@ function mockTransaction(t) {
 }
 
 test('transfer summary returns role-scoped status counts without transfer details', async (t) => {
-  const countDocuments = t.mock.method(Transfer, 'countDocuments', async (filter) => {
-    if (filter.status === 'PAID') return 2;
-    if (filter.status === 'PENDING_APPROVAL') return 3;
-    if (filter.sender && !filter.status) return 5;
-    return 0;
+  let pipeline;
+  t.mock.method(Transfer, 'aggregate', async value => {
+    pipeline = value;
+    return [{
+      total: [{ count: 5 }],
+      byStatus: [{ _id: 'PENDING_APPROVAL', count: 3 }, { _id: 'PAID', count: 2 }]
+    }];
   });
   let response;
   const controller = transferController({});
@@ -34,7 +36,12 @@ test('transfer summary returns role-scoped status counts without transfer detail
     json: (body) => { response = body; }
   }, (error) => { throw error; });
 
-  assert.ok(countDocuments.mock.calls.every(({ arguments: [filter] }) => filter.sender === 'customer-id'));
+  assert.equal(pipeline[0].$match.sender, 'customer-id');
+  assert.deepEqual(pipeline[3].$match, { 'archiveState.archivedAt': null });
+  assert.deepEqual(pipeline[4].$facet, {
+    total: [{ $count: 'count' }],
+    byStatus: [{ $group: { _id: '$status', count: { $sum: 1 } } }]
+  });
   assert.deepEqual(response, {
     success: true,
     data: {
@@ -55,11 +62,14 @@ test('transfer summary returns role-scoped status counts without transfer detail
 });
 
 test('agent transfer summary separates recipient assignments from sender-side visibility', async (t) => {
-  const countDocuments = t.mock.method(Transfer, 'countDocuments', async (filter) => {
-    if (filter.assignedAgent) return 2;
-    if (filter.$or && !filter.status) return 6;
-    if (filter.status === 'PROCESSING') return 6;
-    return 0;
+  let pipeline;
+  t.mock.method(Transfer, 'aggregate', async value => {
+    pipeline = value;
+    return [{
+      total: [{ count: 6 }],
+      byStatus: [{ _id: 'PROCESSING', count: 6 }],
+      assignedByStatus: [{ _id: 'ASSIGNED', count: 2 }, { _id: 'PROCESSING', count: 2 }]
+    }];
   });
   let response;
   const controller = transferController({});
@@ -70,9 +80,11 @@ test('agent transfer summary separates recipient assignments from sender-side vi
     json: (body) => { response = body; }
   }, (error) => { throw error; });
 
-  const visibilityFilter = countDocuments.mock.calls[0].arguments[0];
-  assert.deepEqual(visibilityFilter, { $or: [{ assignedAgent: 'agent-id' }, { sourceAgent: 'agent-id' }] });
-  assert.ok(countDocuments.mock.calls.some(({ arguments: [filter] }) => filter.assignedAgent === 'agent-id' && filter.status === 'PROCESSING'));
+  assert.deepEqual(pipeline[0].$match, { $or: [{ assignedAgent: 'agent-id' }, { sourceAgent: 'agent-id' }] });
+  assert.deepEqual(pipeline[4].$facet.assignedByStatus, [
+    { $match: { assignedAgent: 'agent-id', status: { $in: ['ASSIGNED', 'PROCESSING'] } } },
+    { $group: { _id: '$status', count: { $sum: 1 } } }
+  ]);
   assert.deepEqual(response.data, {
     total: 6,
     byStatus: {
@@ -90,14 +102,14 @@ test('agent transfer summary separates recipient assignments from sender-side vi
 });
 
 test('admin transfer summary requires transfer-read permission', async (t) => {
-  const countDocuments = t.mock.method(Transfer, 'countDocuments', async () => 0);
+  const aggregate = t.mock.method(Transfer, 'aggregate', async () => []);
   const controller = transferController({});
 
   await assert.rejects(controller.getTransferSummary({
     user: { role: 'ADMIN', _id: 'admin-id', permissions: [] }
   }, { json: () => assert.fail('Must not return transfer summary data.') }, (error) => { throw error; }));
 
-  assert.equal(countDocuments.mock.calls.length, 0);
+  assert.equal(aggregate.mock.calls.length, 0);
 });
 
 test('archive listing is scoped to the current user and the selected view', async t => {
@@ -334,17 +346,11 @@ test('CSV export uses scoped, filtered, sorted records and protects spreadsheet 
     sourceAgent: { name: 'Sender Agent' },
     assignedAgent: { name: 'Recipient Agent' }
   };
-  let filter;
-  let sort;
-  let projection;
-  const query = {
-    select(value) { projection = value; return this; },
-    populate() { return this; },
-    sort(value) { sort = value; return this; },
-    lean() { return this; },
-    cursor() { return Readable.from([record]); }
-  };
-  t.mock.method(Transfer, 'find', value => { filter = value; return query; });
+  let pipeline;
+  t.mock.method(Transfer, 'aggregate', value => {
+    pipeline = value;
+    return { cursor: () => Readable.from([record]) };
+  });
   let output = '';
   const response = new Writable({
     write(chunk, encoding, callback) {
@@ -361,14 +367,19 @@ test('CSV export uses scoped, filtered, sorted records and protects spreadsheet 
     query: { scope: 'receipts', status: 'PAID', fromDate: '2026-01-01', toDate: '2026-01-31', sortBy: 'sourceAmountMinor', sortOrder: 'asc' }
   }, response, error => { throw error; });
 
+  const filter = pipeline[0].$match;
+  const sort = pipeline.find(stage => stage.$sort)?.$sort;
+  const projection = pipeline.find(stage => stage.$project)?.$project;
   assert.equal(filter.sender, 'customer-id');
   assert.equal(filter.status, 'PAID');
   assert.equal(filter.createdAt.$gte.toISOString(), '2026-01-01T00:00:00.000Z');
   assert.equal(filter.createdAt.$lt.toISOString(), '2026-02-01T00:00:00.000Z');
   assert.deepEqual(sort, { sourceAmountMinor: 1, _id: 1 });
+  assert.equal(pipeline[1].$lookup.from, TransferArchive.collection.name);
+  assert.deepEqual(pipeline.find(stage => stage.$match && stage.$match['archiveState.archivedAt'] === null)?.$match, { 'archiveState.archivedAt': null });
   assert.match(headers['content-type'], /^text\/csv/);
   assert.equal(headers['content-disposition'], 'attachment; filename=JT-Transfer-receipts.csv');
-  assert.match(projection, /assignedAt.*acceptedAt/);
+  assert.ok(projection.assignedAt && projection.acceptedAt && projection.paidAt);
   assert.match(output, /TRF-TEST-1/);
   assert.match(output, /"Admin Example","ADMIN"/);
   assert.match(output, /2026-01-15T12:10:00\.000Z","2026-01-15T12:15:00\.000Z"/);
@@ -380,7 +391,7 @@ test('CSV export uses scoped, filtered, sorted records and protects spreadsheet 
 });
 
 test('receipt-only transaction exports are unavailable to non-customer roles', async t => {
-  const find = t.mock.method(Transfer, 'find', () => assert.fail('No private receipt data may be queried.'));
+  const aggregate = t.mock.method(Transfer, 'aggregate', () => assert.fail('No private receipt data may be queried.'));
   const controller = transferController({});
 
   await assert.rejects(controller.exportTransfersCsv({
@@ -388,11 +399,11 @@ test('receipt-only transaction exports are unavailable to non-customer roles', a
     query: { scope: 'receipts' }
   }, {}, error => { throw error; }), /receipt-only exports are available to customer accounts/i);
 
-  assert.equal(find.mock.calls.length, 0);
+  assert.equal(aggregate.mock.calls.length, 0);
 });
 
 test('CSV exports require administrators to have transfer-read permission', async t => {
-  const find = t.mock.method(Transfer, 'find', () => assert.fail('No transfer data may be queried.'));
+  const aggregate = t.mock.method(Transfer, 'aggregate', () => assert.fail('No transfer data may be queried.'));
   const controller = transferController({});
 
   await assert.rejects(controller.exportTransfersCsv({
@@ -400,19 +411,15 @@ test('CSV exports require administrators to have transfer-read permission', asyn
     query: {}
   }, {}, error => { throw error; }), /transfer-reading permission/i);
 
-  assert.equal(find.mock.calls.length, 0);
+  assert.equal(aggregate.mock.calls.length, 0);
 });
 
 test('payout CSV exports are paid-only and scoped to the assigned agent', async t => {
-  let filter;
-  const query = {
-    select() { return this; },
-    populate() { return this; },
-    sort() { return this; },
-    lean() { return this; },
-    cursor() { return Readable.from([]); }
-  };
-  t.mock.method(Transfer, 'find', value => { filter = value; return query; });
+  let pipeline;
+  t.mock.method(Transfer, 'aggregate', value => {
+    pipeline = value;
+    return { cursor: () => Readable.from([]) };
+  });
   const response = new Writable({ write(chunk, encoding, callback) { callback(); } });
   const headers = {};
   response.setHeader = (name, value) => { headers[name.toLowerCase()] = value; };
@@ -423,14 +430,14 @@ test('payout CSV exports are paid-only and scoped to the assigned agent', async 
     query: { scope: 'payouts', sortBy: 'createdAt', sortOrder: 'desc' }
   }, response, error => { throw error; });
 
-  assert.deepEqual(filter, { assignedAgent: 'agent-id', status: 'PAID' });
+  assert.deepEqual(pipeline[0].$match, { assignedAgent: 'agent-id', status: 'PAID' });
   assert.equal(headers['content-type'], 'text/csv; charset=utf-8');
   assert.equal(headers['content-disposition'], 'attachment; filename=JT-Transfer-payouts.csv');
   assert.equal(headers['cache-control'], 'private, no-store');
 });
 
 test('customers cannot export payout records', async t => {
-  const find = t.mock.method(Transfer, 'find', () => assert.fail('Customer payout data must not be queried.'));
+  const aggregate = t.mock.method(Transfer, 'aggregate', () => assert.fail('Customer payout data must not be queried.'));
   const controller = transferController({});
 
   await assert.rejects(controller.exportTransfersCsv({
@@ -438,7 +445,81 @@ test('customers cannot export payout records', async t => {
     query: { scope: 'payouts' }
   }, {}, error => { throw error; }), /payout exports are unavailable to customer accounts/i);
 
-  assert.equal(find.mock.calls.length, 0);
+  assert.equal(aggregate.mock.calls.length, 0);
+});
+
+test('PDF record exports apply caller filters and return a direct PDF attachment', async t => {
+  const record = {
+    reference: 'TRF-REPORT-1',
+    status: 'PAID',
+    createdAt: new Date('2026-01-15T12:00:00.000Z'),
+    senderName: 'Customer Example',
+    senderPhone: '+34123456789',
+    recipientName: 'Recipient Example',
+    recipientPhone: '+2207654321',
+    sourceAmountMinor: 1234,
+    sourceCurrency: 'EUR',
+    payoutAmountMinor: 5678,
+    payoutCurrency: 'GMD'
+  };
+  let pipeline;
+  t.mock.method(Transfer, 'aggregate', value => {
+    pipeline = value;
+    return Promise.resolve([record]);
+  });
+  t.mock.method(BusinessSettings, 'findById', () => ({
+    lean: async () => ({ businessName: 'Jomma-MT' })
+  }));
+  const headers = {};
+  let pdf;
+  const response = {
+    setHeader(name, value) { headers[name.toLowerCase()] = value; },
+    send(value) { pdf = value; }
+  };
+  const controller = transferController({});
+
+  await controller.exportTransferReportPdf({
+    user: { role: 'ADMIN', _id: 'admin-id', permissions: ['TRANSFERS_READ'] },
+    query: { status: 'PAID', sortBy: 'priority', sortOrder: 'asc' },
+    get: () => 'en'
+  }, response, error => { throw error; });
+
+  const filter = pipeline[0].$match;
+  const priorityStage = pipeline.find(stage => stage.$addFields?._priority);
+  const sortStage = pipeline.find(stage => stage.$sort?._priority);
+  const projection = pipeline.find(stage => stage.$project)?.$project;
+  const limit = pipeline.find(stage => stage.$limit)?.$limit;
+  assert.equal(filter.status, 'PAID');
+  assert.ok(priorityStage);
+  assert.deepEqual(sortStage.$sort, { _priority: 1, createdAt: -1, _id: -1 });
+  assert.ok(projection.reference && projection.senderPhone && projection.recipientPhone && projection.sourceAmountMinor && projection.payoutCurrency);
+  assert.equal(limit, 501);
+  assert.equal(pipeline[1].$lookup.from, TransferArchive.collection.name);
+  assert.deepEqual(pipeline.find(stage => stage.$match && stage.$match['archiveState.archivedAt'] === null)?.$match, { 'archiveState.archivedAt': null });
+  assert.equal(headers['content-type'], 'application/pdf');
+  assert.equal(headers['content-disposition'], 'attachment; filename=JT-Transfer-transactions.pdf');
+  assert.equal(headers['cache-control'], 'private, no-store');
+  assert.equal(headers['content-length'], pdf.length);
+  assert.ok(pdf.toString('latin1').startsWith('%PDF-1.4'));
+  assert.ok(pdf.toString('latin1').includes('TRF-REPORT-1'));
+  assert.ok(pdf.toString('latin1').includes('+34123456789'));
+});
+
+test('PDF record exports reject oversized reports before PDF generation', async t => {
+  let pipeline;
+  t.mock.method(Transfer, 'aggregate', value => {
+    pipeline = value;
+    return Promise.resolve(Array.from({ length: 501 }, () => ({})));
+  });
+  const controller = transferController({});
+
+  await assert.rejects(controller.exportTransferReportPdf({
+    user: { role: 'ADMIN', _id: 'admin-id', permissions: ['TRANSFERS_READ'] },
+    query: {},
+    get: () => 'en'
+  }, {}, error => { throw error; }), /limited to 500 records.*download the CSV export/i);
+
+  assert.equal(pipeline.find(stage => stage.$limit)?.$limit, 501);
 });
 
 test('eligible transfer receipts download as an individual PDF', async t => {

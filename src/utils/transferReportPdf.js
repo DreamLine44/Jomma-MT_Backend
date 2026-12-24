@@ -10,11 +10,38 @@ const COLUMNS = [
   { key: 'reference', label: 'REFERENCE', width: 93, maxLength: 15 },
   { key: 'status', label: 'STATUS', width: 79, maxLength: 16 },
   { key: 'createdAt', label: 'CREATED', width: 89, maxLength: 12 },
-  { key: 'senderName', label: 'SENDER', width: 148, maxLength: 26 },
-  { key: 'recipientName', label: 'RECIPIENT', width: 148, maxLength: 26 },
+  { key: 'sender', label: 'SENDER / PHONE', width: 148, maxLength: 26 },
+  { key: 'recipient', label: 'RECIPIENT / PHONE', width: 148, maxLength: 26 },
   { key: 'sentAmount', label: 'SENT', width: 104, maxLength: 18 },
   { key: 'payoutAmount', label: 'PAYOUT', width: 104, maxLength: 18 }
 ];
+const SPANISH_LABELS = {
+  reference: 'REFERENCIA',
+  status: 'ESTADO',
+  createdAt: 'CREADO',
+  sender: 'REMITENTE / TEL.',
+  recipient: 'DESTINATARIO / TEL.',
+  sentAmount: 'ENVIADO',
+  payoutAmount: 'DESEMBOLSO',
+  title: 'REGISTROS DE TRANSACCIONES',
+  generated: 'Generado el',
+  matchingRecords: 'registros coincidentes',
+  summary: 'RESUMEN DE EXPORTACIÓN',
+  recordCount: 'Número de registros',
+  totalSent: 'Total enviado',
+  totalPayout: 'Total desembolsado',
+  privateReport: 'Informe privado de transacciones',
+  statuses: {
+    PENDING_APPROVAL: 'Pendiente de aprobación',
+    APPROVED: 'Aprobado',
+    ASSIGNED: 'Asignado',
+    PROCESSING: 'En proceso',
+    ON_HOLD: 'En espera',
+    PAID: 'Pagado',
+    REJECTED: 'Rechazado',
+    CANCELLED: 'Cancelado'
+  }
+};
 
 function printable(value) {
   return String(value ?? '-')
@@ -77,8 +104,21 @@ function formatMinorUnits(amount) {
   return `${amount / 100n}.${String(amount % 100n).padStart(2, '0')}`;
 }
 
-function buildTransferReportPdf(records, { businessName = 'JT Transfer', generatedAt = new Date() } = {}) {
+function buildTransferReportPdf(records, { businessName = 'JT Transfer', generatedAt = new Date(), language = 'en' } = {}) {
   if (!Array.isArray(records)) throw new TypeError('Transfer report records must be an array.');
+  const isSpanish = language === 'es';
+  const labels = isSpanish ? SPANISH_LABELS : {
+    title: 'TRANSACTION RECORDS',
+    generated: 'Generated',
+    matchingRecords: 'matching records',
+    summary: 'EXPORT SUMMARY',
+    recordCount: 'Record count',
+    totalSent: 'Total sent',
+    totalPayout: 'Total payout',
+    privateReport: 'Private transaction report',
+    statuses: {}
+  };
+  const columnLabel = column => isSpanish ? (SPANISH_LABELS[column.key] || column.label) : column.label;
 
   const pages = [];
   let commands;
@@ -98,7 +138,7 @@ function buildTransferReportPdf(records, { businessName = 'JT Transfer', generat
     rectangle(MARGIN, y - 22, totalWidth, 22, '0.91 0.95 0.99');
     let x = MARGIN;
     for (const column of COLUMNS) {
-      text(column.label, x + 5, y - 14, 6.5, 'F2', '0.16 0.35 0.60');
+      text(columnLabel(column), x + 5, y - 14, 6.5, 'F2', '0.16 0.35 0.60');
       x += column.width;
     }
     rule(MARGIN, y - 22, totalWidth, '0.72 0.81 0.91');
@@ -108,9 +148,9 @@ function buildTransferReportPdf(records, { businessName = 'JT Transfer', generat
     commands = [];
     pages.push(commands);
     text(String(businessName || 'JT Transfer').toUpperCase(), MARGIN, 566, 9, 'F2', '0.18 0.49 0.91');
-    text('TRANSACTION RECORDS', MARGIN, 544, 17, 'F2', '0.07 0.16 0.31');
-    text(`${records.length} matching records`, MARGIN, 527, 8, 'F1', '0.38 0.44 0.52');
-    text(`Generated ${dateLabel(generatedAt)}`, 680, 566, 7, 'F1', '0.38 0.44 0.52');
+    text(labels.title, MARGIN, 544, 17, 'F2', '0.07 0.16 0.31');
+    text(`${records.length} ${labels.matchingRecords}`, MARGIN, 527, 8, 'F1', '0.38 0.44 0.52');
+    text(`${labels.generated} ${dateLabel(generatedAt)}`, 680, 566, 7, 'F1', '0.38 0.44 0.52');
     rule(MARGIN, 514, PAGE_WIDTH - MARGIN * 2, '0.18 0.49 0.91');
     y = 500;
     tableHeader();
@@ -127,10 +167,10 @@ function buildTransferReportPdf(records, { businessName = 'JT Transfer', generat
     nextPageIfNeeded();
     const values = {
       reference: record.reference,
-      status: String(record.status || '-').replaceAll('_', ' '),
+      status: labels.statuses[record.status] || String(record.status || '-').replaceAll('_', ' ').toLowerCase().replace(/\b\w/g, character => character.toUpperCase()),
       createdAt: dateLabel(record.createdAt),
-      senderName: record.senderName,
-      recipientName: record.recipientName,
+      sender: record.senderPhone ? `${record.senderName || '-'} (${record.senderPhone})` : record.senderName,
+      recipient: record.recipientPhone ? `${record.recipientName || '-'} (${record.recipientPhone})` : record.recipientName,
       sentAmount: amountLabel(record.sourceAmountMinor, record.sourceCurrency),
       payoutAmount: amountLabel(record.payoutAmountMinor, record.payoutCurrency)
     };
@@ -153,16 +193,16 @@ function buildTransferReportPdf(records, { businessName = 'JT Transfer', generat
 
   const summaryLines = [];
   for (const currency of ['EUR', 'GBP', 'GMD']) {
-    if (sentTotals.has(currency)) summaryLines.push(`Total sent ${currency}: ${formatMinorUnits(sentTotals.get(currency))} ${currency}`);
+    if (sentTotals.has(currency)) summaryLines.push(`${labels.totalSent} (${currency}): ${formatMinorUnits(sentTotals.get(currency))} ${currency}`);
   }
   for (const currency of ['EUR', 'GBP', 'GMD']) {
-    if (payoutTotals.has(currency)) summaryLines.push(`Total payout ${currency}: ${formatMinorUnits(payoutTotals.get(currency))} ${currency}`);
+    if (payoutTotals.has(currency)) summaryLines.push(`${labels.totalPayout} (${currency}): ${formatMinorUnits(payoutTotals.get(currency))} ${currency}`);
   }
   if (y - (35 + summaryLines.length * 12) < 58) startPage();
   y -= 14;
-  text('EXPORT SUMMARY', MARGIN, y, 8, 'F2', '0.12 0.35 0.66');
+  text(labels.summary, MARGIN, y, 8, 'F2', '0.12 0.35 0.66');
   y -= 14;
-  text(`Record count: ${records.length}`, MARGIN, y, 7, 'F2');
+  text(`${labels.recordCount}: ${records.length}`, MARGIN, y, 7, 'F2');
   for (const summaryLine of summaryLines) {
     y -= 12;
     text(summaryLine, MARGIN, y, 7);
@@ -170,7 +210,7 @@ function buildTransferReportPdf(records, { businessName = 'JT Transfer', generat
 
   pages.forEach((page, index) => {
     page.push(`0.87 0.90 0.94 RG 0.6 w ${MARGIN} 42 m ${PAGE_WIDTH - MARGIN} 42 l S`);
-    page.push(`BT /F1 7 Tf 0.42 0.49 0.58 rg ${MARGIN} 28 Td (Private transaction report) Tj ET`);
+    page.push(`BT /F1 7 Tf 0.42 0.49 0.58 rg ${MARGIN} 28 Td (${escapePdfText(labels.privateReport)}) Tj ET`);
     page.push(`BT /F1 7 Tf 0.42 0.49 0.58 rg 753 28 Td (${index + 1} / ${pages.length}) Tj ET`);
   });
 

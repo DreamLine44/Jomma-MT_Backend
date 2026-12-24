@@ -9,10 +9,11 @@ const schema = new mongoose.Schema({
 schema.index({ user: 1, createdAt: -1 });
 schema.index({ user: 1, readAt: 1 });
 async function enqueueWebhook(doc) {
-  if (!process.env.NOTIFICATION_WEBHOOK_URL || !process.env.JWT_REFRESH_SECRET) return;
+  const encryptionSecret = process.env.DELIVERY_ENCRYPTION_KEY || process.env.JWT_REFRESH_SECRET;
+  if (!process.env.NOTIFICATION_WEBHOOK_URL || !encryptionSecret) return;
   const { enqueueNotification } = require('../services/deliveryOutbox');
   await enqueueNotification({
-    secret: process.env.JWT_REFRESH_SECRET,
+    secret: encryptionSecret,
     session: doc.$session(),
     payload: {
       notificationId: doc.id,

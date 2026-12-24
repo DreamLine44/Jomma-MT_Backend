@@ -79,3 +79,37 @@ test('refreshing one session increments only that session version', async t => {
   assert.equal(payload.gen, 7);
   assert.equal(payload.sid, authSession.id);
 });
+
+test('session inventory excludes sessions from older user versions', async t => {
+  const userId = '507f1f77bcf86cd799439011';
+  let filter;
+  const currentSession = {
+    id: '507f191e810c19729de860ea',
+    createdAt: new Date(),
+    lastUsedAt: new Date(),
+    expiresAt: new Date(Date.now() + 60000)
+  };
+  t.mock.method(AuthSession, 'find', query => {
+    filter = query;
+    return {
+      sort: () => ({
+        select: async () => [currentSession]
+      })
+    };
+  });
+
+  const app = express();
+  app.get('/sessions', (req, _res, next) => {
+    req.user = { _id: userId, refreshTokenVersion: 8 };
+    req.jwtPayload = { sid: currentSession.id };
+    next();
+  }, authController({}).listSessions);
+  app.use(errorHandler);
+
+  const response = await request(app).get('/sessions');
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  assert.equal(filter.user, userId);
+  assert.equal(filter.userVersion, 8);
+  assert.equal(response.body.data.length, 1);
+  assert.equal(response.body.data[0].current, true);
+});

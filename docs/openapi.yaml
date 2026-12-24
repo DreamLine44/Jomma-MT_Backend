@@ -360,11 +360,18 @@ paths:
       responses:
         '201': { description: Admin-created transfer is assigned and reserved; customer/agent requests await Admin assignment }
     get:
-      summary: List transfers visible to the authenticated role
+      summary: List non-archived transfers visible to the authenticated role
       parameters:
         - in: query
           name: q
           schema: { type: string, maxLength: 80 }
+        - in: query
+          name: reference
+          schema: { type: string, maxLength: 40 }
+        - in: query
+          name: agentId
+          description: Administrator-only filter for transfers assigned to or sourced by the specified agent.
+          schema: { type: string, pattern: '^[0-9a-fA-F]{24}$' }
         - in: query
           name: status
           schema: { type: string, enum: [AWAITING_APPROVAL, CONFIRMED, COMPLETED, CLOSED, ALL, PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
@@ -376,7 +383,7 @@ paths:
           schema: { type: string, format: date }
         - in: query
           name: sortBy
-          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor], default: createdAt }
+          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor, priority], default: createdAt }
         - in: query
           name: sortOrder
           schema: { type: string, enum: [asc, desc], default: desc }
@@ -384,15 +391,22 @@ paths:
         '200': { description: Transfer list }
   /transfers/export:
     get:
-      summary: Download all matching role-visible transfer records as CSV
-      description: Customers may use scope=receipts to export only receipt-eligible transfers. Agents see only assigned and sender-side records. Administrators require TRANSFERS_READ.
+      summary: Download all matching role-visible, non-archived transfer records as CSV
+      description: Applies the same role scope, personal-archive visibility, filters and ordering as the active transfer list. Customers may use scope=receipts to export only receipt-eligible transfers. Agents see only assigned and sender-side records; payout scope includes only paid transfers assigned to the agent. Administrators require TRANSFERS_READ.
       parameters:
         - in: query
           name: scope
-          schema: { type: string, enum: [all, receipts], default: all }
+          schema: { type: string, enum: [all, receipts, payouts], default: all }
         - in: query
           name: q
           schema: { type: string, maxLength: 80 }
+        - in: query
+          name: reference
+          schema: { type: string, maxLength: 40 }
+        - in: query
+          name: agentId
+          description: Administrator-only filter for transfers assigned to or sourced by the specified agent.
+          schema: { type: string, pattern: '^[0-9a-fA-F]{24}$' }
         - in: query
           name: status
           schema: { type: string, enum: [AWAITING_APPROVAL, CONFIRMED, COMPLETED, CLOSED, ALL, PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
@@ -404,7 +418,7 @@ paths:
           schema: { type: string, format: date }
         - in: query
           name: sortBy
-          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor], default: createdAt }
+          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor, priority], default: createdAt }
         - in: query
           name: sortOrder
           schema: { type: string, enum: [asc, desc], default: desc }
@@ -415,14 +429,24 @@ paths:
             text/csv:
               schema: { type: string, format: binary }
         '403': { description: The role may not access the requested export scope }
-  /transfers/receipts/archive:
+  /transfers/export/pdf:
     get:
-      summary: Download eligible role-visible PDF receipts in a ZIP archive
-      description: Uses the authenticated role's transfer scope and the same search, status, date and sort filters as the transfer list. Returns 404 when no eligible receipts match.
+      summary: Download a filtered transfer report as PDF
+      description: Applies the same role scope, personal-archive visibility, filters and ordering as the active transfer list. Customers may use scope=receipts; agents may use scope=payouts for their paid transfers. Administrators require TRANSFERS_READ. Reports are limited to 500 records; use the CSV export for larger result sets.
       parameters:
+        - in: query
+          name: scope
+          schema: { type: string, enum: [all, receipts, payouts], default: all }
         - in: query
           name: q
           schema: { type: string, maxLength: 80 }
+        - in: query
+          name: reference
+          schema: { type: string, maxLength: 40 }
+        - in: query
+          name: agentId
+          description: Administrator-only filter for transfers assigned to or sourced by the specified agent.
+          schema: { type: string, pattern: '^[0-9a-fA-F]{24}$' }
         - in: query
           name: status
           schema: { type: string, enum: [AWAITING_APPROVAL, CONFIRMED, COMPLETED, CLOSED, ALL, PENDING_APPROVAL, APPROVED, ASSIGNED, PROCESSING, ON_HOLD, PAID, REJECTED, CANCELLED] }
@@ -434,24 +458,24 @@ paths:
           schema: { type: string, format: date }
         - in: query
           name: sortBy
-          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor], default: createdAt }
+          schema: { type: string, enum: [createdAt, status, reference, sourceAmountMinor, payoutAmountMinor, priority], default: createdAt }
         - in: query
           name: sortOrder
           schema: { type: string, enum: [asc, desc], default: desc }
       responses:
         '200':
-          description: ZIP archive of individual PDF receipts for eligible transfers
+          description: Landscape PDF report of matching records and currency-grouped totals
           content:
-            application/zip:
+            application/pdf:
               schema: { type: string, format: binary }
-        '403': { description: The role lacks permission for the requested records }
-        '404': { description: No eligible receipts match the filters }
+        '403': { description: The role may not access the requested export scope }
+        '413': { description: More than 500 matching records; narrow filters or use CSV }
   /transfers/summary:
     get:
-      summary: Get transfer totals and status counts for the authenticated role
+      summary: Get non-archived transfer totals and status counts for the authenticated role
       responses:
         '200':
-          description: Role-scoped transfer counts, including recipient-assigned counts for agents
+          description: Role-scoped non-archived transfer counts, including recipient-assigned counts for agents
           content:
             application/json:
               schema:

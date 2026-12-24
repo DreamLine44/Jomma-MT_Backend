@@ -67,6 +67,26 @@ function loadEnv() {
   }
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
   const passwordResetFromEmail = (process.env.PASSWORD_RESET_FROM_EMAIL || '').trim();
+  const deliveryEncryptionSecret = (process.env.DELIVERY_ENCRYPTION_KEY || '').trim();
+  const deliveryEncryptionPreviousSecrets = (process.env.DELIVERY_ENCRYPTION_PREVIOUS_KEYS || '')
+    .split(';').map(secret => secret.trim()).filter(Boolean);
+  if (deliveryEncryptionSecret && deliveryEncryptionSecret.length < 32) {
+    throw new Error('DELIVERY_ENCRYPTION_KEY must be at least 32 characters.');
+  }
+  if (deliveryEncryptionSecret && [
+    process.env.JWT_ACCESS_SECRET,
+    process.env.JWT_REFRESH_SECRET
+  ].includes(deliveryEncryptionSecret)) {
+    throw new Error('DELIVERY_ENCRYPTION_KEY must be different from JWT secrets.');
+  }
+  if (deliveryEncryptionPreviousSecrets.some(secret => secret.length < 32)) {
+    throw new Error('Each DELIVERY_ENCRYPTION_PREVIOUS_KEYS value must be at least 32 characters.');
+  }
+  const deliveryEncryptionKeys = [...new Set([
+    deliveryEncryptionSecret || process.env.JWT_REFRESH_SECRET,
+    ...deliveryEncryptionPreviousSecrets,
+    process.env.JWT_REFRESH_SECRET
+  ])];
   const hasResendDelivery = Boolean(resendApiKey && passwordResetFromEmail);
   if (hasResendDelivery && !isValidEmail(passwordResetFromEmail)) {
     throw new Error('PASSWORD_RESET_FROM_EMAIL must be a valid email address.');
@@ -88,6 +108,8 @@ function loadEnv() {
     notificationWebhookUrl: notificationWebhookUrl || null,
     resendApiKey: resendApiKey || null,
     passwordResetFromEmail: passwordResetFromEmail || null,
+    deliveryEncryptionSecret: deliveryEncryptionSecret || process.env.JWT_REFRESH_SECRET,
+    deliveryEncryptionKeys,
     corsOrigins,
     businessName: process.env.BUSINESS_NAME || 'JT Transfer',
     businessPhone: process.env.BUSINESS_PHONE || '',

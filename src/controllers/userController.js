@@ -9,6 +9,7 @@ const AppError = require('../utils/AppError');
 const asyncHandler = require('../utils/asyncHandler');
 const audit = require('../services/auditService');
 const {withTransaction} = require('../services/transactionService');
+const realtimeIntegration = require('../services/realtimeIntegration');
 
 module.exports = (config) => ({
   createUser: asyncHandler(async (req, res) => {
@@ -204,6 +205,7 @@ module.exports = (config) => ({
    await audit(req,'USER_STATUS_CHANGED','User',user.id,before,{status},cleanReason,session);
    return {id:user.id,status};
   });
+  await realtimeIntegration.disconnectUserSockets(result.id);
   res.json({success:true,data:result});
  }),
   updateAdminPermissions: asyncHandler(async(req,res)=>{if(!isValidObjectId(req.params.id))throw new AppError('Invalid administrator ID.');const permissions=req.body.permissions;const reason=String(req.body.reason||'').trim();if(reason.length<5||reason.length>500)throw new AppError('A reason of 5–500 characters is required.');if(!Array.isArray(permissions))throw new AppError('Permissions must be an array.');if(permissions.some(p=>!ADMIN_PERMISSIONS.includes(p))||new Set(permissions).size!==permissions.length)throw new AppError('Invalid or duplicated permission.');const result=await withTransaction(async session=>{const target=await User.findOne({_id:req.params.id,role:'ADMIN'}).session(session);if(!target)throw new AppError('Admin account not found.',404);const before={permissions:target.permissions};target.permissions=permissions;await target.save({session});await audit(req,'ADMIN_PERMISSIONS_CHANGED','User',target.id,before,{permissions},reason,session);return {id:target.id,permissions:target.permissions};});res.json({success:true,data:result});})

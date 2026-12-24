@@ -11,6 +11,7 @@ const audit = require('../services/auditService');
 const { withTransaction } = require('../services/transactionService');
 const { createTotpSecret, verifyTotp } = require('../utils/totp');
 const { enqueuePasswordReset } = require('../services/deliveryOutbox');
+const realtimeIntegration = require('../services/realtimeIntegration');
 
 function passwordResetEmail(token, language) {
   if (language === 'es') {
@@ -441,6 +442,7 @@ module.exports = (config) => ({
   listSessions: asyncHandler(async (req, res) => {
     const rows = await AuthSession.find({
       user: req.user._id,
+      userVersion: req.user.refreshTokenVersion,
       revokedAt: { $exists: false },
       expiresAt: { $gt: new Date() }
     }).sort({ lastUsedAt: -1, createdAt: -1 }).select('createdAt lastUsedAt ip userAgent expiresAt');
@@ -466,6 +468,7 @@ module.exports = (config) => ({
       await audit(req, 'AUTH_SESSION_REVOKED', 'AuthSession', row.id, null, { revoked: true }, null, session);
       return row;
     });
+    await realtimeIntegration.disconnectUserSockets(req.user._id, result.id);
     res.json({ success: true, data: { id: result.id, revoked: true } });
   }),
   revokeAllSessions: asyncHandler(async (req, res) => {
@@ -482,6 +485,7 @@ module.exports = (config) => ({
       );
       await audit(req, 'AUTH_ALL_SESSIONS_REVOKED', 'User', req.user.id, null, { revoked: true }, null, session);
     });
+    await realtimeIntegration.disconnectUserSockets(req.user._id);
     res.json({ success: true, message: 'All sessions revoked.' });
   }),
   logout: asyncHandler(async (req, res) => {
@@ -502,6 +506,7 @@ module.exports = (config) => ({
       );
       await audit(req, 'AUTH_LOGOUT', 'User', req.user.id, null, { refreshTokenRevoked: true }, null, session);
     });
+    await realtimeIntegration.disconnectUserSockets(req.user._id, req.jwtPayload?.sid);
     res.json({ success: true, message: 'Logged out.' });
   }),
   changePassword: asyncHandler(async (req, res) => {
@@ -525,6 +530,11 @@ module.exports = (config) => ({
       user.refreshTokenHash = undefined;
       user.refreshTokenExpiresAt = undefined;
       user.refreshTokenVersion++;
+      await AuthSession.updateMany(
+        { user: user._id, revokedAt: { $exists: false } },
+        { $set: { revokedAt: new Date() } },
+        { session }
+      );
       activatedPendingAccount = user.status === 'PENDING' && user.invitationAccepted === true;
       if (activatedPendingAccount) user.status = 'ACTIVE';
       await user.save({ session });
@@ -534,6 +544,7 @@ module.exports = (config) => ({
       }, null, session);
     });
 
+    await realtimeIntegration.disconnectUserSockets(req.user._id);
     res.json({
       success: true,
       message: 'Password changed. All existing sessions were revoked.',

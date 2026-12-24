@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { loadEnv } = require('../../src/config/env');
 
 function withEnv(values, callback) {
-  const keys = ['MONGODB_URI', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET', 'JWT_ACCESS_EXPIRES_IN', 'NODE_ENV', 'PORT', 'ACCESS_TOKEN_MINUTES', 'REFRESH_TOKEN_DAYS', 'BCRYPT_ROUNDS', 'LOGIN_RATE_LIMIT', 'API_RATE_LIMIT', 'EXCHANGE_RATE_MAX_AGE_HOURS', 'TRUST_PROXY_HOPS', 'REALTIME_ENABLED', 'CORS_ORIGINS', 'PASSWORD_RESET_WEBHOOK_URL', 'NOTIFICATION_WEBHOOK_URL', 'RESEND_API_KEY', 'PASSWORD_RESET_FROM_EMAIL'];
+  const keys = ['MONGODB_URI', 'JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET', 'JWT_ACCESS_EXPIRES_IN', 'NODE_ENV', 'PORT', 'ACCESS_TOKEN_MINUTES', 'REFRESH_TOKEN_DAYS', 'BCRYPT_ROUNDS', 'LOGIN_RATE_LIMIT', 'API_RATE_LIMIT', 'EXCHANGE_RATE_MAX_AGE_HOURS', 'TRUST_PROXY_HOPS', 'REALTIME_ENABLED', 'CORS_ORIGINS', 'PASSWORD_RESET_WEBHOOK_URL', 'NOTIFICATION_WEBHOOK_URL', 'RESEND_API_KEY', 'PASSWORD_RESET_FROM_EMAIL', 'DELIVERY_ENCRYPTION_KEY', 'DELIVERY_ENCRYPTION_PREVIOUS_KEYS'];
   const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];
   Object.assign(process.env, values);
@@ -91,6 +91,36 @@ test('rejects known placeholder JWT secrets', () => {
     JWT_ACCESS_SECRET: 'replace_with_a_random_secret_at_least_32_characters',
     JWT_REFRESH_SECRET: 'replace_with_another_random_secret_at_least_32_characters'
   }, () => assert.throws(loadEnv, /placeholder/i));
+});
+
+test('configures a dedicated delivery key with legacy-key fallback', () => {
+  const previousKey = 'previous-delivery-secret-at-least-32-characters';
+  const currentKey = 'current-delivery-secret-at-least-32-characters';
+  withEnv({
+    MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
+    JWT_ACCESS_SECRET: 'a'.repeat(40),
+    JWT_REFRESH_SECRET: 'b'.repeat(40),
+    DELIVERY_ENCRYPTION_KEY: currentKey,
+    DELIVERY_ENCRYPTION_PREVIOUS_KEYS: previousKey
+  }, () => {
+    const config = loadEnv();
+    assert.equal(config.deliveryEncryptionSecret, currentKey);
+    assert.deepEqual(config.deliveryEncryptionKeys, [currentKey, previousKey, 'b'.repeat(40)]);
+  });
+
+  withEnv({
+    MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
+    JWT_ACCESS_SECRET: 'a'.repeat(40),
+    JWT_REFRESH_SECRET: 'b'.repeat(40),
+    DELIVERY_ENCRYPTION_KEY: 'too-short'
+  }, () => assert.throws(loadEnv, /DELIVERY_ENCRYPTION_KEY must be at least 32 characters/));
+
+  withEnv({
+    MONGODB_URI: 'mongodb://localhost:27017/jomma_mt',
+    JWT_ACCESS_SECRET: 'a'.repeat(40),
+    JWT_REFRESH_SECRET: 'b'.repeat(40),
+    DELIVERY_ENCRYPTION_KEY: 'b'.repeat(40)
+  }, () => assert.throws(loadEnv, /DELIVERY_ENCRYPTION_KEY must be different from JWT secrets/));
 });
 
 test('warns when the unsupported JWT access expiry variable is configured', () => {

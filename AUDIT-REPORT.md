@@ -1,10 +1,19 @@
 # Jomma-MT — Re-audit and hardening report (updated 2026-12-22)
 
+## Latest remediation continuation
+
+- Session inventory now excludes sessions from older account token generations. Password changes mark all active session records revoked in the same database transaction, and account/session revocation paths disconnect the corresponding authenticated realtime sockets after the authoritative database change.
+- Delivery-outbox payloads support a separate optional encryption key, key IDs, legacy ciphertext decryption, and configured previous-key fallback for rotation. Outbound requests carry stable delivery IDs as idempotency headers; delivery remains at-least-once and webhook consumers must deduplicate.
+- Both `.gitignore` files now exclude local env files and common build/cache/log/key material while allowing example env templates. Verified that the backend `.env.development.local` still exists and is ignored; its contents were not read or modified.
+- Removed user-facing toast messages for optional realtime connection failures; the failures remain visible in browser diagnostics while data refresh remains available.
+- Latest verification: backend 179 tests passed and 2 MongoDB replica-set integration tests were skipped; backend syntax/import checks passed. Frontend 49 tests, lint, and production build passed.
+- This is local code verification, not production certification. Replica-set behavior still needs `TEST_MONGODB_URI`; deployment topology, external delivery provider and receiver behavior, secret rotation/history cleanup, backups/restore drills, monitoring, accounting acceptance, and applicable payment/compliance approvals remain operational or business prerequisites.
+
 ## 2026-12-23 audit continuation
 
 - Corrected administrator-created transfers to remain pending until an administrator explicitly approves them, while keeping agent reservations and approval notifications intact.
 - Made explicit refreshes and realtime-triggered fetches bypass stale in-flight GET responses. Per-resource request sequencing prevents an unrelated refresh from discarding valid results or leaving the initial workspace load stuck.
-- Removed periodic REST fallback polling in favor of authenticated WebSocket activity updates, enabled realtime by default in sample configuration, and corrected the local frontend/backend realtime overrides that had explicitly disabled it. WebSocket connection failures are surfaced to the user; manual Refresh remains available.
+- Removed periodic REST fallback polling in favor of authenticated WebSocket activity updates, enabled realtime by default in sample configuration, and corrected the local frontend/backend realtime overrides that had explicitly disabled it. WebSocket failures are logged without adding UI noise; manual Refresh remains available.
 - Expanded realtime activity keys and recipient routing so funding confirmation/disputes/cancellations, wallet adjustments, transfer status changes, payouts, and affected users' notifications refresh the relevant records, balances, ledger, and audit history.
 - Prevented wallet funding confirmation and adjustments from overflowing the wallet accounting version, without changing balances or creating partial financial records.
 - Regression suites passed: frontend 43 tests across 10 files; backend 167 unit tests; frontend lint/build; backend syntax and import checks; both project diffs pass `git diff --check`.
@@ -77,9 +86,9 @@
 - Admin member creation confirms the initial password before submission. Help text directs members to change that password through Account Security.
 - Fixed the confirmed 500 error for Agent member creation. Mongoose rejected multi-document wallet creation inside a MongoDB session because `ordered: true` was missing. The wallets are now created in the same transaction with ordered insertion; isolated local reproduction now returns 201/PENDING.
 - Unsupported characters in generated PDF receipts are shown using explicit Unicode code-point notation rather than silently disappearing. This preserves character identity but is not full Unicode font rendering.
-- Transfer history is filterable by status and creation-date range and sortable by date, reference, sent amount, payout amount or status. The same validated, role-scoped query drives visible pages and a streamed CSV export covering all matching pages.
+- Transfer history is filterable by status and creation-date range and sortable by priority, date, reference, sent amount, payout amount or status. The same validated, role-scoped, personal-archive-aware query and ordering drive the active list and CSV/PDF exports; PDF reports are capped at 500 records.
 - Customers can export receipt-eligible history separately. Agents can export only transfers where they are assigned recipient-side or sender-side agents; customers remain limited to their own transfers, and administrators need `TRANSFERS_READ`. CSV values use exact minor-unit amounts, include record counts and sent/payout totals grouped by currency (never mixed-currency totals), are protected against spreadsheet formula injection, and are served with private/no-store caching.
-- Individual approved-transfer PDFs remain available to the submitting customer and participating agents; the UI offers them only when the transfer is eligible. Admins with transfer-read access can also download them. Receipts download directly as PDFs from the corresponding transaction or payout row; transaction and payout records are available as CSV exports.
+- Individual approved-transfer PDFs remain available to the submitting customer and participating agents; the UI offers them only when the transfer is eligible. Admins with transfer-read access can also download them. Receipts download directly as PDFs from the corresponding transaction or payout row; filtered transaction records can be downloaded as CSV or as a bounded, landscape PDF report.
 - Production rate limits now use atomic fixed-window buckets in shared MongoDB storage, so multiple API replicas share counters. Startup automatically creates and verifies the rate-limit TTL index when needed; the DB user needs index-creation privilege on first setup. Tests retain the in-memory store. Validate the existing one-hop proxy/IP configuration against the actual ingress before deployment.
 
 ## Changes made in v1.7.0
