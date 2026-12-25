@@ -22,7 +22,7 @@ test('wallet statement PDF includes every activity across multiple pages', () =>
   });
   const text = pdf.toString('latin1');
   assert.equal(text.includes('/Type /Page'), true);
-  assert.equal((text.match(/\/Type \/Page /g) || []).length, 3);
+  assert.equal((text.match(/\/Type \/Page /g) || []).length, 4);
   assert.equal(text.includes('REF-83'), true);
-  assert.equal(text.includes('Page 3 of 3'), true);
+  assert.equal(text.includes('Page 4 of 4'), true);
 });

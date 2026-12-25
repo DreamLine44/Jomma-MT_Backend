@@ -4,6 +4,11 @@ function pdfText(value) {
   return String(value ?? '-').replace(/[\r\n]+/g, ' ').replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
 }
 
+function fit(value, length) {
+  const text = String(value ?? '-').replace(/\s+/g, ' ').trim();
+  return text.length <= length ? text : `${text.slice(0, Math.max(0, length - 3))}...`;
+}
+
 function buildWalletStatementPdf({ accountName = 'Wallet account', currency, openingBalance, closingBalance, totals, events }) {
   const commandsForPage = (pageEvents, pageNumber, pageCount) => {
     const commands = [];
@@ -19,8 +24,9 @@ function buildWalletStatementPdf({ accountName = 'Wallet account', currency, ope
     rule(716);
     text('Date', 42, 700, 8, true);
     text('Reference', 92, 700, 8, true);
-    text('Activity', 205, 700, 8, true);
-    text('Amount', 425, 700, 8, true);
+    text('Activity', 175, 700, 8, true);
+    text('Party / counterparty', 305, 700, 8, true);
+    text('Amount', 455, 700, 8, true);
     text('Balance', 505, 700, 8, true);
     rule(688);
     let y = 674;
@@ -28,17 +34,19 @@ function buildWalletStatementPdf({ accountName = 'Wallet account', currency, ope
     for (const event of pageEvents) {
       text(event.createdAt ? new Date(event.createdAt).toISOString().slice(0, 10) : '-', 42, y, 7);
       text(String(event.reference || '-').slice(0, 18), 92, y, 7);
-      text(String(event.activity || '-').slice(0, 34), 205, y, 7);
-      text(String(event.amount), 425, y, 7);
+      text(fit(event.activity, 23), 175, y, 7);
+      text(fit(event.party, 24), 305, y, 7);
+      text(String(event.amount), 455, y, 7);
       text(String(event.runningBalance), 505, y, 7);
-      y -= 15;
+      text(fit(event.details, 70), 175, y - 9, 6);
+      y -= 25;
     }
     rule(55);
     text(`Funding ${totals.fundingMinor || '0.00'} | Adjustments ${totals.adjustmentNetMinor || '0.00'} | Payouts ${totals.paidOutMinor || '0.00'}`, 42, 40, 8);
     return Buffer.from(commands.join('\n'), 'latin1');
   };
 
-  const pageSize = 40;
+  const pageSize = 24;
   const chunks = events.length ? Array.from({ length: Math.ceil(events.length / pageSize) }, (_, index) => events.slice(index * pageSize, (index + 1) * pageSize)) : [[]];
   const objects = {};
   objects[1] = Buffer.from('<< /Type /Catalog /Pages 2 0 R >>', 'latin1');

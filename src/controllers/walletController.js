@@ -118,6 +118,8 @@ function walletStatementEvents(filter) {
         _id: { transactionId: '$transactionId', reference: '$reference', entryType: '$entryType' },
         createdAt: { $min: '$createdAt' },
         note: { $max: '$note' },
+        createdById: { $first: '$createdBy' },
+        ownerId: { $first: '$owner' },
         availableDebitMinor: sumAccount('AGENT_WALLET_AVAILABLE', 'debitMinor'),
         availableCreditMinor: sumAccount('AGENT_WALLET_AVAILABLE', 'creditMinor'),
         reservedDebitMinor: sumAccount('AGENT_WALLET_RESERVED', 'debitMinor'),
@@ -134,6 +136,42 @@ function walletStatementEvents(filter) {
           ]
         }
       }
+    },
+    {
+      $lookup: {
+        from: 'users',
+        localField: 'createdById',
+        foreignField: '_id',
+        as: 'actor'
+      }
+    },
+    {
+      $lookup: {
+        from: 'users',
+        localField: 'ownerId',
+        foreignField: '_id',
+        as: 'walletOwner'
+      }
+    },
+    {
+      $lookup: {
+        from: 'transfers',
+        let: { statementReference: '$_id.reference' },
+        pipeline: [
+          { $match: { $expr: { $eq: ['$reference', '$$statementReference'] } } },
+          { $project: { senderName: 1, recipientName: 1, senderPhone: 1, recipientPhone: 1 } },
+          { $limit: 1 }
+        ],
+        as: 'transfer'
+      }
+    },
+    {
+      $addFields: {
+        actorName: { $ifNull: [{ $arrayElemAt: ['$actor.name', 0] }, 'System'] },
+        ownerName: { $ifNull: [{ $arrayElemAt: ['$walletOwner.name', 0] }, 'Wallet account'] },
+        senderName: { $arrayElemAt: ['$transfer.senderName', 0] },
+        recipientName: { $arrayElemAt: ['$transfer.recipientName', 0] }
+      }
     }
   ];
 }
@@ -141,24 +179,24 @@ function walletStatementEvents(filter) {
 async function* walletStatementCsvRows(cursor, { currency, openingBalanceMinor, sortOrder, totals }) {
   const opening = BigInt(openingBalanceMinor);
   const closing = opening + BigInt(totals.netChangeMinor || 0);
-  yield '\uFEFFRecord type,Date,Reference,Activity,Amount,Currency,Balance change,Running balance,Note\r\n';
+  yield '\uFEFFRecord type,Date,Reference,Activity,Amount,Currency,Balance change,Running balance,Party / Counterparty,Details,Note\r\n';
   yield [
-    'SUMMARY', 'Opening balance', '', '', formatMinorUnits(opening), currency, '', '', ''
+    'SUMMARY', 'Opening balance', '', '', formatMinorUnits(opening), currency, '', '', '', '', ''
   ].map(csvCell).join(',') + '\r\n';
   yield [
-    'SUMMARY', 'Confirmed admin funding', '', '', formatMinorUnits(totals.fundingMinor), currency, '', '', ''
+    'SUMMARY', 'Confirmed admin funding', '', '', formatMinorUnits(totals.fundingMinor), currency, '', '', '', '', ''
   ].map(csvCell).join(',') + '\r\n';
   yield [
-    'SUMMARY', 'Wallet adjustments (net)', '', '', formatMinorUnits(totals.adjustmentNetMinor), currency, '', '', ''
+    'SUMMARY', 'Wallet adjustments (net)', '', '', formatMinorUnits(totals.adjustmentNetMinor), currency, '', '', '', '', ''
   ].map(csvCell).join(',') + '\r\n';
   yield [
-    'SUMMARY', 'Agent payouts and accepted transfers', '', '', formatMinorUnits(totals.paidOutMinor), currency, '', '', ''
+    'SUMMARY', 'Agent payouts and accepted transfers', '', '', formatMinorUnits(totals.paidOutMinor), currency, '', '', '', '', ''
   ].map(csvCell).join(',') + '\r\n';
   yield [
-    'SUMMARY', 'Closing balance', '', '', formatMinorUnits(closing), currency, '', '', ''
+    'SUMMARY', 'Closing balance', '', '', formatMinorUnits(closing), currency, '', '', '', '', ''
   ].map(csvCell).join(',') + '\r\n';
   yield [
-    'SUMMARY', 'Activity records', '', '', totals.count || 0, '', '', '', ''
+    'SUMMARY', 'Activity records', '', '', totals.count || 0, '', '', '', '', '', ''
   ].map(csvCell).join(',') + '\r\n\r\n';
   let runningBalance = sortOrder === 'asc' ? opening : closing;
   for await (const event of cursor) {
@@ -167,25 +205,39 @@ async function* walletStatementCsvRows(cursor, { currency, openingBalanceMinor, 
     const type = event._id.entryType;
     let activity = type;
     let amount = 0;
+    let party = event.ownerName || '';
+    let details = event.note || '';
     if (type === 'WALLET_FUNDING') {
       activity = 'Admin funding confirmed';
       amount = (event.availableCreditMinor || 0) - (event.availableDebitMinor || 0);
+      party = event.actorName || 'Administrator';
+      details = `Wallet funded by ${party}`;
     } else if (type === 'WALLET_ADJUSTMENT') {
       const adjustment = (event.availableCreditMinor || 0) - (event.availableDebitMinor || 0);
       activity = adjustment >= 0 ? 'Wallet adjustment credit' : 'Wallet adjustment debit';
       amount = Math.abs(adjustment);
+      party = event.actorName || 'Administrator';
+      details = `Wallet adjustment made by ${party}`;
     } else if (type === 'CUSTOMER_PAYOUT') {
       activity = 'Agent payout';
       amount = event.paidOutCreditMinor;
+      party = event.senderName || event.ownerName || 'Customer';
+      details = event.recipientName ? `Payout for ${event.recipientName}; transfer ${event._id.reference || ''}` : `Payout transfer ${event._id.reference || ''}`;
     } else if (type === 'TRANSFER_ACCEPTANCE') {
       activity = 'Transfer accepted; payout balance committed';
       amount = event.paidOutCreditMinor;
+      party = event.recipientName || event.ownerName || 'Recipient';
+      details = `Accepted by ${event.ownerName || 'agent'}${event.senderName ? ` for transfer from ${event.senderName}` : ''}`;
     } else if (type === 'TRANSFER_RESERVATION') {
       activity = 'Transfer funds reserved';
       amount = event.reservedCreditMinor;
+      party = event.recipientName || 'Recipient';
+      details = `${event.senderName ? `Transfer from ${event.senderName}` : 'Transfer'} for ${party}; reserved by ${event.ownerName || 'agent'}`;
     } else if (type === 'RESERVATION_RELEASE') {
       activity = 'Transfer reservation released';
       amount = event.availableCreditMinor;
+      party = event.actorName || event.ownerName || 'Agent';
+      details = `Reserved funds released${event.actorName ? ` by ${event.actorName}` : ''}`;
     }
     yield [
       'ACTIVITY',
@@ -196,6 +248,8 @@ async function* walletStatementCsvRows(cursor, { currency, openingBalanceMinor, 
       currency,
       formatMinorUnits(change),
       formatMinorUnits(runningBalance),
+      party,
+      details,
       event.note || ''
     ].map(csvCell).join(',') + '\r\n';
     if (sortOrder === 'desc') runningBalance -= change;
@@ -361,11 +415,34 @@ module.exports = (config) => ({
           activity = 'Reservation released';
           amount = event.availableCreditMinor;
         }
+        let party = event.ownerName || '';
+        let details = event.note || '';
+        if (type === 'WALLET_FUNDING') {
+          party = event.actorName || 'Administrator';
+          details = `Wallet funded by ${party}`;
+        } else if (type === 'WALLET_ADJUSTMENT') {
+          party = event.actorName || 'Administrator';
+          details = `Wallet adjustment made by ${party}`;
+        } else if (type === 'CUSTOMER_PAYOUT') {
+          party = event.senderName || event.ownerName || 'Customer';
+          details = event.recipientName ? `Payout for ${event.recipientName}; transfer ${event._id.reference || ''}` : `Payout transfer ${event._id.reference || ''}`;
+        } else if (type === 'TRANSFER_ACCEPTANCE') {
+          party = event.recipientName || event.ownerName || 'Recipient';
+          details = `Accepted by ${event.ownerName || 'agent'}${event.senderName ? ` for transfer from ${event.senderName}` : ''}`;
+        } else if (type === 'TRANSFER_RESERVATION') {
+          party = event.recipientName || 'Recipient';
+          details = `${event.senderName ? `Transfer from ${event.senderName}` : 'Transfer'} for ${party}; reserved by ${event.ownerName || 'agent'}`;
+        } else if (type === 'RESERVATION_RELEASE') {
+          party = event.actorName || event.ownerName || 'Agent';
+          details = `Reserved funds released${event.actorName ? ` by ${event.actorName}` : ''}`;
+        }
         const row = {
           createdAt: event.createdAt,
           reference: event._id.reference || '',
           note: event.note || '',
           activity,
+          party,
+          details,
           amount: formatMinorUnits(amount),
           runningBalance: formatMinorUnits(runningBalance)
         };

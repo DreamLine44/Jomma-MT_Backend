@@ -2,9 +2,10 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const QRCode = require('qrcode');
 const { fromMinorUnits } = require('./money');
 
-const LOGO_JPEG = fs.readFileSync(path.join(__dirname, '../assets/jt-transfer-mark.jpg'));
+const LOGO_JPEG = fs.readFileSync(path.join(__dirname, '../assets/jomma-mt-wordmark.jpg'));
 
 function pdfText(value) {
   return String(value ?? '-')
@@ -32,7 +33,7 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
   const label = (english, spanish) => isSpanish ? spanish : english;
   const commands = [];
   const text = (value, x, y, size = 9, bold = false, color = '0.10 0.18 0.30') => {
-    commands.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${color} rg ${x} ${y} Td (${pdfText(value)}) Tj ET`);
+    commands.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${color} rg 1 0 0 1 ${x} ${y} Tm (${pdfText(value)}) Tj ET`);
   };
   const centeredText = (value, y, size = 9, bold = false, color = '0.10 0.18 0.30') => {
     const width = String(value).length * size * 0.52;
@@ -42,59 +43,54 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
     const width = String(value).length * size * 0.52;
     text(value, 553 - width, y, size, bold, color);
   };
-  const rule = (x1, y, x2, color = '0.78 0.83 0.89') => {
-    commands.push(`${color} RG 0.7 w ${x1} ${y} m ${x2} ${y} l S`);
+  const rule = (x1, y, x2, color = '0.78 0.83 0.89', width = 0.7) => {
+    commands.push(`${color} RG ${width} w ${x1} ${y} m ${x2} ${y} l S`);
   };
 
-  const businessName = config.businessName || 'JT Transfer';
-  commands.push('q 48 0 0 48 42 756 cm /Logo Do Q');
-  text(businessName, 102, 787, 20, true, '0.04 0.12 0.30');
-  text(label('Send More. Get More.', 'Envía más. Obtén más.'), 102, 769, 10, false, '0.10 0.18 0.30');
-  text(label('Fast • Secure • Reliable', 'Rápido • Seguro • Confiable'), 385, 785, 10, true, '0.10 0.18 0.30');
-  rule(42, 744, 553, '0.18 0.49 0.91');
+  const businessName = config.businessName || 'Jomma-MT';
+  commands.push('q 285 0 0 79 42 744 cm /Logo Do Q');
+  text('Fast • Secure • Reliable', 382, 789, 11, true, '0.10 0.18 0.30');
+  text('Money Transfer Service', 382, 772, 10, false, '0.10 0.18 0.30');
+  rule(42, 744, 553, '0.18 0.49 0.91', 1);
 
-  centeredText(label('MONEY TRANSFER RECEIPT', 'RECIBO DE TRANSFERENCIA'), 713, 18, true, '0.04 0.12 0.30');
-  const status = transfer.status === 'PAID'
-    ? label('Transfer Paid', 'Transferencia pagada')
-    : `${label('Transfer', 'Transferencia')} ${String(transfer.status || '').replaceAll('_', ' ')}`;
-  centeredText(status, 677, 15, true, '0.04 0.12 0.30');
-  centeredText(transfer.status === 'PAID'
-    ? label('This transfer is recorded as paid.', 'Esta transferencia está registrada como pagada.')
-    : label('This receipt shows the current transfer status.', 'Este recibo muestra el estado actual de la transferencia.'),
-    658, 8);
-  rule(42, 642, 553, '0.78 0.83 0.89');
+  centeredText(label('MONEY TRANSFER RECEIPT', 'RECIBO DE TRANSFERENCIA'), 713, 18, true);
+  rule(42, 694, 553, '0.78 0.83 0.89');
+  text('✓', 42, 662, 16, true, '0.18 0.49 0.91');
+  text(label('Transfer Paid', 'Transferencia pagada'), 68, 664, 16, true);
+  text(label('This transfer is recorded as paid.', 'Esta transferencia está registrada como pagada.'), 68, 646, 8);
+  rule(42, 637, 553, '0.78 0.83 0.89');
 
-  centeredText(label('Transaction Reference No:', 'Referencia de la transacción:'), 618, 8);
-  centeredText(transfer.reference || '-', 592, 18, true, '0.04 0.12 0.30');
+  centeredText(label('Transaction Reference No:', 'Referencia de la transacción:'), 615, 8);
+  centeredText(transfer.reference || '-', 591, 18, true);
   rule(42, 570, 553, '0.78 0.83 0.89');
 
-  text(label('Sender Details', 'Datos del remitente'), 42, 544, 11, true, '0.04 0.12 0.30');
+  text(label('Sender Details', 'Datos del remitente'), 42, 544, 11, true);
   rule(42, 536, 260, '0.18 0.49 0.91');
-  text(label('Name', 'Nombre'), 42, 514, 8, false, '0.38 0.44 0.52');
-  text(transfer.senderName || '-', 110, 514, 9, true);
-  text(label('Phone', 'Teléfono'), 42, 492, 8, false, '0.38 0.44 0.52');
-  text(transfer.senderPhone || '-', 110, 492, 9, true);
+  text(label('Name', 'Nombre'), 42, 514, 8);
+  text(transfer.senderName || '-', 105, 514, 9, true);
+  text(label('Phone', 'Teléfono'), 42, 492, 8);
+  text(transfer.senderPhone || '-', 105, 492, 9, true);
 
-  text(label('Recipient Details', 'Datos del destinatario'), 300, 544, 11, true, '0.04 0.12 0.30');
+  text(label('Recipient Details', 'Datos del destinatario'), 300, 544, 11, true);
   rule(300, 536, 553, '0.18 0.49 0.91');
-  text(label('Name', 'Nombre'), 300, 514, 8, false, '0.38 0.44 0.52');
+  text(label('Name', 'Nombre'), 300, 514, 8);
   text(transfer.recipientName || '-', 368, 514, 9, true);
-  text(label('Phone', 'Teléfono'), 300, 492, 8, false, '0.38 0.44 0.52');
+  text(label('Phone', 'Teléfono'), 300, 492, 8);
   text(transfer.recipientPhone || '-', 368, 492, 9, true);
-  text(label('Agent', 'Agente'), 300, 470, 8, false, '0.38 0.44 0.52');
+  text(label('Agent', 'Agente'), 300, 470, 8);
   text(transfer.assignedAgent?.name || 'Not recorded', 368, 470, 9, true);
 
-  text(label('Transfer Summary', 'Resumen de la transferencia'), 42, 431, 11, true, '0.04 0.12 0.30');
+  text(label('Transfer Summary', 'Resumen de la transferencia'), 42, 431, 11, true);
   rule(42, 423, 553, '0.18 0.49 0.91');
   text(label('Sending Amount', 'Importe enviado'), 42, 397, 9);
-  rightText(amount(transfer.sourceAmountMinor, transfer.sourceCurrency), 397, 10, true, '0.04 0.12 0.30');
+  rightText(amount(transfer.sourceAmountMinor, transfer.sourceCurrency), 397, 10, true);
   text(label('Exchange Rate', 'Tipo de cambio'), 42, 370, 9);
   rightText(`1 ${transfer.sourceCurrency || ''} = ${transfer.exchangeRate} ${transfer.payoutCurrency || ''}`, 370, 9, true);
-  text(label('Recipient Receives', 'El destinatario recibe'), 42, 323, 14, true, '0.04 0.12 0.30');
-  rightText(amount(transfer.payoutAmountMinor, transfer.payoutCurrency), 323, 14, true, '0.04 0.12 0.30');
+  text(label('Recipient Receives', 'El destinatario recibe'), 42, 323, 14, true);
+  rightText(amount(transfer.payoutAmountMinor, transfer.payoutCurrency), 323, 14, true);
   rule(42, 300, 553, '0.18 0.49 0.91');
 
-  text(label('Transaction Information', 'Información de la transacción'), 42, 273, 11, true, '0.04 0.12 0.30');
+  text(label('Transaction Information', 'Información de la transacción'), 42, 273, 11, true);
   rule(42, 265, 553, '0.18 0.49 0.91');
   const info = [
     [label('Created', 'Creada'), dateText(transfer.createdAt)],
@@ -106,13 +102,27 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
   ];
   let y = 238;
   for (const [name, value] of info) {
-    text(name, 42, y, 8, false, '0.38 0.44 0.52');
+    text(name, 42, y, 8);
     text(value, 215, y, 8, true);
     y -= 25;
   }
 
-  centeredText(`${label('Thank you for using', 'Gracias por usar')} ${businessName}.`, 78, 12, true, '0.04 0.12 0.30');
-  centeredText(label('This receipt is a record of the transfer and does not independently confirm that funds have been collected.', 'Este recibo es un registro de la transferencia y no confirma de forma independiente que los fondos hayan sido cobrados.'), 58, 7);
+  const qr = QRCode.create(transfer.reference || '', { errorCorrectionLevel: 'M' });
+  const qrSize = qr.modules.size;
+  const moduleSize = 3.8;
+  const qrX = 445;
+  const qrY = 112;
+  for (let row = 0; row < qrSize; row += 1) {
+    for (let column = 0; column < qrSize; column += 1) {
+      if (qr.modules.get(row, column)) {
+        commands.push(`0.05 0.10 0.18 rg ${qrX + column * moduleSize} ${qrY + (qrSize - row - 1) * moduleSize} ${moduleSize} ${moduleSize} re f`);
+      }
+    }
+  }
+  text(label('Reference code', 'Código de referencia'), 445, 95, 8);
+
+  centeredText(`${label('Thank you for using', 'Gracias por usar')} ${businessName}.`, 58, 12, true);
+  centeredText(label('This receipt is a record of the transfer and does not independently confirm that funds have been collected.', 'Este recibo es un registro de la transferencia y no confirma de forma independiente que los fondos hayan sido cobrados.'), 38, 7);
 
   const objects = [];
   objects[1] = Buffer.from('<< /Type /Catalog /Pages 2 0 R >>', 'latin1');
@@ -120,11 +130,10 @@ function buildReceiptPdf(transfer, config = {}, { language = 'en' } = {}) {
   objects[3] = Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>', 'latin1');
   objects[4] = Buffer.from('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>', 'latin1');
   objects[5] = Buffer.concat([
-    Buffer.from(`<< /Type /XObject /Subtype /Image /Width 240 /Height 240 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${LOGO_JPEG.length} >>\nstream\n`, 'latin1'),
+    Buffer.from(`<< /Type /XObject /Subtype /Image /Width 1800 /Height 500 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${LOGO_JPEG.length} >>\nstream\n`, 'latin1'),
     LOGO_JPEG,
     Buffer.from('\nendstream', 'latin1')
   ]);
-  // Centered output requires PDF text matrix positions. The receipt is intentionally compact and fits one page.
   const stream = Buffer.from(commands.join('\n'), 'latin1');
   objects[6] = Buffer.from('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> /XObject << /Logo 5 0 R >> >> /Contents 7 0 R >>', 'latin1');
   objects[7] = Buffer.concat([
