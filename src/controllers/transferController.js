@@ -641,7 +641,7 @@ module.exports = (config) => ({
       const notifyIds=[transfer.assignedAgent,transfer.sender,transfer.sourceAgent]
         .filter(Boolean).map(String)
         .filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
-      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer approved',message:`Transfer ${transfer.reference} is approved and ready for agent confirmation.`,type:'TRANSFER'})),{session,ordered:true});
+      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer approved',message:`Transfer ${transfer.reference} is approved and ready for agent confirmation.`,type:'TRANSFER',resourceType:'Transfer',resourceId:transfer._id})),{session,ordered:true});
       return transfer;
     });
     realtimeIntegration.emitActivity({
@@ -682,7 +682,7 @@ module.exports = (config) => ({
       await record.save({session});
       await audit(req,'TRANSFER_REJECTED','Transfer',record.id,{status:'PENDING_APPROVAL'},{status:'REJECTED'},reason,session);
       const notifyIds=[record.sender,record.sourceAgent,record.assignedAgent].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
-      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer rejected',message:`Transfer ${record.reference} was rejected. Reason: ${reason}`,type:'TRANSFER'})),{session,ordered:true});
+      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer rejected',message:`Transfer ${record.reference} was rejected. Reason: ${reason}`,type:'TRANSFER',resourceType:'Transfer',resourceId:record._id})),{session,ordered:true});
       return record;
     });
     realtimeIntegration.emitActivity({
@@ -720,7 +720,7 @@ module.exports = (config) => ({
           const pendingMessage=wasPending
             ? `Transfer ${transfer.reference} is assigned to you and awaits administrator approval.`
             : `Transfer ${transfer.reference} is ready for your confirmation.`;
-          await Notification.create([{user:agentId,title:wasPending?'Transfer assigned':'Transfer ready for confirmation',message:pendingMessage,type:'TRANSFER'}],{session});
+          await Notification.create([{user:agentId,title:wasPending?'Transfer assigned':'Transfer ready for confirmation',message:pendingMessage,type:'TRANSFER',resourceType:'Transfer',resourceId:transfer._id}],{session});
           await audit(req,'TRANSFER_ASSIGNED','Transfer',transfer.id,before,{status:transfer.status,assignedAgent:agentId},null,session);
         }
         return transfer;

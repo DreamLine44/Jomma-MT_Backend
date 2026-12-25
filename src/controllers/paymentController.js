@@ -62,7 +62,7 @@ module.exports = (config) => ({
       await transfer.save({session});
       await audit(req,'TRANSFER_PAID','Transfer',transfer.id,{status:previous},{status:'PAID',paidAt:transfer.paidAt,recipientConfirmed:true},payoutNote,session);
       const notifyIds=[transfer.sender,transfer.sourceAgent,transfer.createdBy].filter(Boolean).map(String).filter((id,index,all)=>id!==String(req.user._id)&&all.indexOf(id)===index);
-      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer paid',message:`Transfer ${transfer.reference} has been marked as paid.`,type:'TRANSFER'})),{session,ordered:true});
+      if(notifyIds.length)await Notification.create(notifyIds.map(user=>({user,title:'Transfer paid',message:`Transfer ${transfer.reference} has been marked as paid.`,type:'TRANSFER',resourceType:'Transfer',resourceId:transfer._id})),{session,ordered:true});
       return transfer;
     });
     realtimeIntegration.emitActivity({

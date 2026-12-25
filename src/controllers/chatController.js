@@ -105,7 +105,9 @@ module.exports = () => ({
       user: recipientId,
       title: 'New chat message',
       message: `${req.user.name}: ${body.slice(0, 160)}`,
-      type: 'CHAT'
+      type: 'CHAT',
+      resourceType: 'Conversation',
+      resourceId: conversation._id
     });
     realtimeIntegration.emitActivity({
       event: 'chat-message',
