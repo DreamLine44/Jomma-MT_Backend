@@ -9,6 +9,7 @@ const AppError = require('../utils/AppError');
 const asyncHandler = require('../utils/asyncHandler');
 const realtimeIntegration = require('../services/realtimeIntegration');
 const { pagination } = require('../validators/commonValidators');
+const crypto = require('crypto');
 
 const pairKeyFor = (a, b) => [String(a), String(b)].sort().join(':');
 const isAdmin = user => ['SUPER_ADMIN', 'ADMIN'].includes(user.role);
@@ -25,7 +26,38 @@ async function participantConversation(req, conversationId) {
   return conversation;
 }
 
-module.exports = () => ({
+async function uploadVoice(config, { audioBase64, mimeType, durationSeconds }) {
+  if (!config.cloudinaryCloudName || !config.cloudinaryApiKey || !config.cloudinaryApiSecret) {
+    throw new AppError('Voice messaging is not configured. Add Cloudinary credentials to the server environment.', 503, 'VOICE_STORAGE_UNAVAILABLE');
+  }
+  if (typeof audioBase64 !== 'string' || audioBase64.length > 12 * 1024 * 1024) {
+    throw new AppError('Voice recording is missing or too large.', 400);
+  }
+  if (!/^audio\//.test(mimeType || '')) {
+    throw new AppError('Only audio recordings can be uploaded.', 400);
+  }
+  if (audioBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(audioBase64)) {
+    throw new AppError('Voice recording data is invalid.', 400);
+  }
+  const timestamp = Math.floor(Date.now() / 1000);
+  const folder = config.cloudinaryVoiceFolder || 'jt-transfer/voice';
+  const signatureSource = `folder=${folder}&timestamp=${timestamp}${config.cloudinaryApiSecret}`;
+  const signature = crypto.createHash('sha1').update(signatureSource).digest('hex');
+  const form = new FormData();
+  const bytes = Buffer.from(audioBase64, 'base64');
+  const extension = ({ 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg' }[mimeType]) || 'webm';
+  form.append('file', new Blob([bytes], { type: mimeType || 'audio/webm' }), `voice-${Date.now()}.${extension}`);
+  form.append('api_key', config.cloudinaryApiKey);
+  form.append('timestamp', String(timestamp));
+  form.append('folder', folder);
+  form.append('signature', signature);
+  const response = await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(config.cloudinaryCloudName)}/video/upload`, { method: 'POST', body: form });
+  const payload = await response.json();
+  if (!response.ok || !payload.secure_url) throw new AppError(payload.error?.message || 'Voice upload failed.', 502, 'VOICE_UPLOAD_FAILED');
+  return { url: payload.secure_url, publicId: payload.public_id, durationSeconds: Number(durationSeconds) || 0, format: payload.format || 'webm' };
+}
+
+module.exports = config => ({
   contacts: asyncHandler(async (req, res) => {
     const users = await User.find({ _id: { $ne: req.user._id }, status: 'ACTIVE' })
       .select('_id name email role status')
@@ -93,10 +125,11 @@ module.exports = () => ({
     const conversation = await participantConversation(req, req.params.id);
     const body = typeof req.body.body === 'string' ? req.body.body.trim() : '';
     if (!body || body.length > 4000) throw new AppError('Message must be between 1 and 4000 characters.', 400);
+    if (req.user.chatTextEnabled === false) throw new AppError('Text messages are disabled for this account. Use voice messages.', 403, 'TEXT_CHAT_DISABLED');
     const recipientId = conversation.participants.find(id => String(id) !== String(req.user._id));
     const recipient = await User.findById(recipientId);
     if (!recipient || recipient.status !== 'ACTIVE' || !await canChat(req.user, recipient)) throw new AppError('Chat is not allowed for these accounts.', 403, 'CHAT_NOT_ALLOWED');
-    const message = await Message.create({ conversation: conversation._id, sender: req.user._id, body, readBy: [req.user._id] });
+    const message = await Message.create({ conversation: conversation._id, sender: req.user._id, type: 'TEXT', body, readBy: [req.user._id] });
     conversation.lastMessage = body;
     conversation.lastMessageAt = message.createdAt;
     conversation.lastSender = req.user._id;
@@ -116,6 +149,25 @@ module.exports = () => ({
       resourceType: 'Conversation',
       resourceId: conversation.id
     });
+    await message.populate('sender', 'name role');
+    res.status(201).json({ success: true, data: message });
+  }),
+
+  sendVoice: asyncHandler(async (req, res) => {
+    const conversation = await participantConversation(req, req.params.id);
+    const recipientId = conversation.participants.find(id => String(id) !== String(req.user._id));
+    const recipient = await User.findById(recipientId);
+    if (!recipient || recipient.status !== 'ACTIVE' || !await canChat(req.user, recipient)) throw new AppError('Chat is not allowed for these accounts.', 403, 'CHAT_NOT_ALLOWED');
+    const durationSeconds = Number(req.body.durationSeconds);
+    if (!Number.isFinite(durationSeconds) || durationSeconds < 0.1 || durationSeconds > 3600) throw new AppError('Invalid voice duration.', 400);
+    const voice = await uploadVoice(config, { audioBase64: req.body.audioBase64, mimeType: req.body.mimeType, durationSeconds });
+    const message = await Message.create({ conversation: conversation._id, sender: req.user._id, type: 'VOICE', voice, readBy: [req.user._id] });
+    conversation.lastMessage = 'Voice message';
+    conversation.lastMessageAt = message.createdAt;
+    conversation.lastSender = req.user._id;
+    await conversation.save();
+    await Notification.create({ user: recipientId, title: 'New voice message', message: `${req.user.name} sent a voice message`, type: 'CHAT' });
+    realtimeIntegration.emitActivity({ event: 'chat-voice-message', keys: ['chats', 'chatUnreadCount', 'notifications'], userIds: [recipientId], resourceType: 'Conversation', resourceId: conversation.id });
     await message.populate('sender', 'name role');
     res.status(201).json({ success: true, data: message });
   }),

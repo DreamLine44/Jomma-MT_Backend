@@ -9,6 +9,7 @@ const schema = new mongoose.Schema({
   bootstrapCredentialHash: { type: String, select: false },
   role: { type: String, enum: ROLES, required: true },
   permissions: [{ type: String, enum: ADMIN_PERMISSIONS }],
+  chatTextEnabled: { type: Boolean, default: true },
   status: { type: String, enum: USER_STATUSES, default: 'ACTIVE' },
   invitationTokenHash: { type: String, select: false },
   invitationExpiresAt: { type: Date, select: false },

@@ -180,10 +180,12 @@ module.exports = (config) => ({
       }
     });
   }),
-  listUsers: asyncHandler(async(req,res)=>{const filter={};if(req.query.role!==undefined){if(typeof req.query.role!=='string'||!ROLES.includes(req.query.role))throw new AppError('Invalid role filter.');filter.role=req.query.role;}if(req.query.status!==undefined){if(typeof req.query.status!=='string')throw new AppError('Invalid account status filter.');if(req.query.status==='NOT_DISABLED')filter.status={$ne:'DISABLED'};else if(!USER_STATUSES.includes(req.query.status))throw new AppError('Invalid account status filter.');else filter.status=req.query.status;}const paging=pagination(req.query,25,100);const [users,total]=await Promise.all([User.find(filter).select('name email phone role permissions status createdAt +invitationAccepted').sort({createdAt:-1,_id:-1}).skip(paging.skip).limit(paging.limit),User.countDocuments(filter)]);res.json({success:true,data:users,pagination:{page:paging.page,limit:paging.limit,total}});}),
+  listUsers: asyncHandler(async(req,res)=>{const filter={};if(req.query.role!==undefined){if(typeof req.query.role!=='string'||!ROLES.includes(req.query.role))throw new AppError('Invalid role filter.');filter.role=req.query.role;}if(req.query.status!==undefined){if(typeof req.query.status!=='string')throw new AppError('Invalid account status filter.');if(req.query.status==='NOT_DISABLED')filter.status={$ne:'DISABLED'};else if(!USER_STATUSES.includes(req.query.status))throw new AppError('Invalid account status filter.');else filter.status=req.query.status;}const paging=pagination(req.query,25,100);const [users,total]=await Promise.all([User.find(filter).select('name email phone role permissions status chatTextEnabled createdAt +invitationAccepted').sort({createdAt:-1,_id:-1}).skip(paging.skip).limit(paging.limit),User.countDocuments(filter)]);res.json({success:true,data:users,pagination:{page:paging.page,limit:paging.limit,total}});}),
   updateUserStatus: asyncHandler(async(req,res)=>{
   if(!isValidObjectId(req.params.id))throw new AppError('Invalid user ID.');
   const {status,reason}=req.body;const cleanReason=String(reason||'').trim();
+  const chatTextEnabledProvided=Object.hasOwn(req.body,'chatTextEnabled');
+  if(chatTextEnabledProvided&&typeof req.body.chatTextEnabled!=='boolean')throw new AppError('chatTextEnabled must be a boolean.');
   if(!['ACTIVE','SUSPENDED','DISABLED'].includes(status)||cleanReason.length<5||cleanReason.length>500)throw new AppError('Provide a valid status and a reason of 5–500 characters.');
   const result=await withTransaction(async session=>{
    const user=await User.findById(req.params.id).select('+invitationAccepted').session(session);if(!user)throw new AppError('User not found.',404);
@@ -198,12 +200,13 @@ module.exports = (config) => ({
     const pendingFunding=await require('../models/WalletFunding').countDocuments({agent:user._id,status:{$in:['PENDING_CONFIRMATION','DISPUTED']}}).session(session);
     if((reserved[0]?.total||0)>0||active>0||pendingFunding>0)throw new AppError('Resolve this agent’s active sender/recipient transfers, reserved funds and pending/disputed funding before suspending the account.',409);
    }
-   const before={status:user.status};user.status=status;
+   const before={status:user.status,chatTextEnabled:user.chatTextEnabled!==false};user.status=status;
+   if(chatTextEnabledProvided)user.chatTextEnabled=req.body.chatTextEnabled;
    if(status!=='ACTIVE'){user.refreshTokenVersion++;user.refreshTokenHash=undefined;user.refreshTokenExpiresAt=undefined;}
    if(status==='DISABLED'&&user.invitationAccepted===false){user.invitationTokenHash=undefined;user.invitationExpiresAt=undefined;}
    await user.save({session});
-   await audit(req,'USER_STATUS_CHANGED','User',user.id,before,{status},cleanReason,session);
-   return {id:user.id,status};
+   await audit(req,'USER_STATUS_CHANGED','User',user.id,before,{status,chatTextEnabled:user.chatTextEnabled!==false},cleanReason,session);
+   return {id:user.id,status,chatTextEnabled:user.chatTextEnabled!==false};
   });
   await realtimeIntegration.disconnectUserSockets(result.id);
   res.json({success:true,data:result});

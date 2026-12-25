@@ -128,7 +128,7 @@ module.exports = (config) => ({
       return {
         accessToken: jwt.sign({ sub: user.id, ver: authSession ? 0 : user.refreshTokenVersion, ...(authSession ? { sid: authSession.id, gen: user.refreshTokenVersion } : {}) }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' }),
         refreshToken,
-        user: { id: user.id, name: user.name, email: user.email, phone: user.phone || '', role: user.role, permissions: user.permissions, status: user.status }
+        user: { id: user.id, name: user.name, email: user.email, phone: user.phone || '', role: user.role, permissions: user.permissions, status: user.status, chatTextEnabled: user.chatTextEnabled !== false }
       };
     });
     res.json({ success: true, data: tokens });
@@ -376,7 +376,7 @@ module.exports = (config) => ({
       return {
         accessToken: jwt.sign({ sub: user.id, ver: authSession ? 0 : user.refreshTokenVersion, ...(authSession ? { sid: authSession.id, gen: user.refreshTokenVersion } : {}) }, config.accessSecret, { expiresIn: `${config.accessMinutes}m`, algorithm: 'HS256' }),
         refreshToken,
-        user: { id: user.id, name: user.name, email: user.email, phone: user.phone || '', role: user.role, permissions: user.permissions, status: user.status }
+        user: { id: user.id, name: user.name, email: user.email, phone: user.phone || '', role: user.role, permissions: user.permissions, status: user.status, chatTextEnabled: user.chatTextEnabled !== false }
       };
     });
     res.json({ success: true, data: tokens });
@@ -586,7 +586,7 @@ module.exports = (config) => ({
   }),
   getCurrentUser: (req, res) => res.json({
     success: true,
-    data: { id: req.user.id, name: req.user.name, email: req.user.email, phone: req.user.phone || '', role: req.user.role, permissions: req.user.permissions, status: req.user.status }
+    data: { id: req.user.id, name: req.user.name, email: req.user.email, phone: req.user.phone || '', role: req.user.role, permissions: req.user.permissions, status: req.user.status, chatTextEnabled: req.user.chatTextEnabled !== false }
   }),
   activateAccount: asyncHandler(async (req, res) => {
     let activated;

@@ -14,6 +14,7 @@ module.exports = config => {
   router.post('/conversations/:participantId', validateObjectId('participantId'), controller.openConversation);
   router.get('/conversations/:id/messages', validateObjectId('id'), controller.messages);
   router.post('/conversations/:id/messages', validateObjectId('id'), controller.sendMessage);
+  router.post('/conversations/:id/voice', validateObjectId('id'), controller.sendVoice);
   router.patch('/conversations/:id/read', validateObjectId('id'), controller.markRead);
   return router;
 };
