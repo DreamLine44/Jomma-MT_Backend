@@ -361,7 +361,14 @@ module.exports = (config) => ({
           activity = 'Reservation released';
           amount = event.availableCreditMinor;
         }
-        const row = { createdAt: event.createdAt, activity, amount: formatMinorUnits(amount), runningBalance: formatMinorUnits(runningBalance) };
+        const row = {
+          createdAt: event.createdAt,
+          reference: event._id.reference || '',
+          note: event.note || '',
+          activity,
+          amount: formatMinorUnits(amount),
+          runningBalance: formatMinorUnits(runningBalance)
+        };
         if (sortOrder === 'desc') runningBalance -= change;
         return row;
       });
